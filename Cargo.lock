@@ -305,7 +305,7 @@ dependencies = [
 [[package]]
 name = "ec-act"
 version = "0.1.0"
-source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=7b7aca7cdef11dc558c089b8345ffe51a81554c9#7b7aca7cdef11dc558c089b8345ffe51a81554c9"
+source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=8cf522ca697e804374d0397e782de33d7bd0f862#8cf522ca697e804374d0397e782de33d7bd0f862"
 dependencies = [
  "mole-p256",
  "shake",
@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "ec-ihat"
 version = "0.1.0"
-source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=7b7aca7cdef11dc558c089b8345ffe51a81554c9#7b7aca7cdef11dc558c089b8345ffe51a81554c9"
+source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=8cf522ca697e804374d0397e782de33d7bd0f862#8cf522ca697e804374d0397e782de33d7bd0f862"
 dependencies = [
  "mole-p256",
  "subtle",
@@ -739,7 +739,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mole-p256"
 version = "0.1.0"
-source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=7b7aca7cdef11dc558c089b8345ffe51a81554c9#7b7aca7cdef11dc558c089b8345ffe51a81554c9"
+source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs?rev=8cf522ca697e804374d0397e782de33d7bd0f862#8cf522ca697e804374d0397e782de33d7bd0f862"
 dependencies = [
  "getrandom",
  "p256",
