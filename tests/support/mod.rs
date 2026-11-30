@@ -10,16 +10,14 @@ use guac::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ACT_REV: &str = "f1bd64b90408677662bb9f96915d8dc0e58e1ad6";
-pub const IHAT_REV: &str = "ed756147ac9a1cc530d718e749c0fae8090fda7c";
+pub const MOLE_REV: &str = "8cf522ca697e804374d0397e782de33d7bd0f862";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Corpus {
     pub version: u8,
     pub draft: String,
-    pub act_revision: String,
-    pub ihat_revision: String,
+    pub mole_revision: String,
     pub generation: String,
     pub cases: Vec<Transcript>,
 }
