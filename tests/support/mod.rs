@@ -10,7 +10,7 @@ use guac::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const MOLE_REV: &str = "7b7aca7cdef11dc558c089b8345ffe51a81554c9";
+pub const MOLE_REV: &str = "8cf522ca697e804374d0397e782de33d7bd0f862";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

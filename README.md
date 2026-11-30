@@ -6,6 +6,9 @@ Anchors vouch for a Client with [EC-IHAT](https://datatracker.ietf.org/doc/draft
 
 > [!WARNING]
 > Experimental. APIs and wire formats will change as the specifications evolve.
+> EC-ACTv1 is incompatible with the earlier ACTv1 revision. The same Moderator
+> seed derives a different public key. Upgrade Clients and Moderators together,
+> publish the new Moderator configuration, and reissue affected credentials.
 
 ## Features
 

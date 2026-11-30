@@ -20,8 +20,8 @@ resolver = "3"
 browser = ["act/wasm_js", "ec_ihat/wasm_js", "getrandom/wasm_js", "dep:wasm-bindgen", "dep:js-sys"]
 
 [dependencies]
-act = { package = "ec-act", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "7b7aca7cdef11dc558c089b8345ffe51a81554c9" }
-ec_ihat = { package = "ec-ihat", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "7b7aca7cdef11dc558c089b8345ffe51a81554c9" }
+act = { package = "ec-act", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "8cf522ca697e804374d0397e782de33d7bd0f862" }
+ec_ihat = { package = "ec-ihat", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "8cf522ca697e804374d0397e782de33d7bd0f862" }
 base64 = "0.23"
 getrandom = "0.4"
 http-auth = { version = "0.1.10", default-features = false }
