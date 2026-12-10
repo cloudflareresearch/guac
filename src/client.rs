@@ -1,71 +1,48 @@
-use std::{fmt, num::NonZeroU16, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use zeroize::Zeroizing;
 
 use crate::{
     AnchorConfig, EndorsementPolicy, Error, ModeratorConfig,
-    config::REDEMPTION_CONTEXT,
     protocol::{
-        ACT, CHALLENGE_LENGTH, COMMITMENT_LENGTH, CredentialChallenge, CredentialPresentation,
-        CredentialRequest, CredentialResponse, CredentialUpdate, EC_IHAT, EndorsementRequest,
-        EndorsementResponse, ModeratorChallenge, RESPONSE_LENGTH, Reader, RecoveryHandle,
-        VECTOR_PREFIX, batch, digest, put_vector,
+        CredentialChallenge, CredentialNullifier, CredentialPresentation, CredentialRequest,
+        CredentialResponse, CredentialUpdate, EndorsementRequest, EndorsementResponse,
+        NO_ENDORSEMENT, Reader, RecoveryHandle, SeedRng, VECTOR_PREFIX, VOLE_ACT, VOLE_IHAT,
+        canonical_digest, digest, put_vector,
     },
 };
 
-/// Stateless client operations. Each exchange owns its own continuation.
-#[derive(Debug, Default)]
-pub struct Client;
-
-enum GrantPhase {
-    Commitments(NonZeroU16),
-    Responses(Vec<ec_ihat::ClientState>),
-}
-
-/// State awaiting the next Anchor response; not a network request.
+/// Client state awaiting a 1-RTT Anchor issuance response.
 #[must_use]
-pub struct PendingGrant {
+pub struct PendingEndorsement {
     config: AnchorConfig,
-    phase: GrantPhase,
+    state: vole_mole::ihat::PendingToken,
 }
 
-/// A grant either needs another exchange or has produced its endorsements.
-#[derive(Debug)]
-pub enum GrantStep {
-    Continue {
-        request: EndorsementRequest,
-        pending: PendingGrant,
-    },
-    /// One to `count` endorsements, as many as the Anchor granted.
-    Complete(Vec<Endorsement>),
-}
-
-/// A single-use client secret bound to an Anchor key and issuance epoch.
+/// A client endorsement bound to an Anchor key and issuance epoch.
+///
+/// May be presented to any Moderator whose `AnchorSet` includes this Anchor,
+/// up to `presentation_limit` times per Moderator origin.
 #[must_use]
 pub struct Endorsement {
     config: AnchorConfig,
-    token: Box<ec_ihat::Endorsement>,
+    token: Box<vole_mole::ihat::Token>,
+    presentations: BTreeMap<[u8; vole_mole::ihat::CTX_BYTES], u16>,
 }
 
-/// The input selected for the Moderator's advertised endorsement policy.
-#[derive(Debug)]
-pub enum IssuanceInput {
-    Endorsement(Endorsement),
-    WithoutEndorsement,
-}
-
-/// State awaiting a credential issuance response.
+/// Client state awaiting a credential issuance response.
 #[must_use]
 pub struct PendingIssuance {
     config: Arc<ModeratorConfig>,
-    state: act::ClientIssuanceState,
+    state: vole_mole::act::PendingToken,
+    commitment: [u8; 32],
 }
 
 /// A usable client credential, bound to its issuing Moderator and context.
 #[must_use]
 pub struct Credential {
     config: Arc<ModeratorConfig>,
-    token: Box<act::Credential>,
+    token: Box<vole_mole::act::Token>,
 }
 
 /// A spent credential's continuation and exact presentation bytes.
@@ -75,9 +52,11 @@ pub struct Credential {
 #[must_use]
 pub struct PendingPresentation {
     config: Arc<ModeratorConfig>,
-    state: act::ClientSpendState,
+    state: vole_mole::act::PendingSpend,
+    spend: u64,
+    max_top_up: u64,
     presentation: CredentialPresentation,
-    nullifier: [u8; 32],
+    nullifier: CredentialNullifier,
 }
 
 #[derive(Debug)]
@@ -100,13 +79,6 @@ pub struct PresentError {
     pub credential: Credential,
 }
 
-/// A failed credential request returns its input; the endorsement is unspent.
-#[derive(Debug)]
-pub struct RequestError {
-    pub error: Error,
-    pub input: Box<IssuanceInput>,
-}
-
 macro_rules! returned_error {
     ($($name:ident),+) => { $(
         impl fmt::Display for $name {
@@ -123,253 +95,231 @@ macro_rules! returned_error {
     )+ };
 }
 
-returned_error!(UpdateError, PresentError, RequestError);
+returned_error!(UpdateError, PresentError);
 
-impl Client {
-    /// Asks for up to `count` endorsements; the Anchor may grant fewer.
-    pub fn start_grant(
-        &self,
-        configuration: &AnchorConfig,
-        count: NonZeroU16,
-    ) -> (EndorsementRequest, PendingGrant) {
-        (
-            EndorsementRequest {
-                body: count.get().to_be_bytes().to_vec(),
+impl AnchorConfig {
+    /// Starts a 1-RTT endorsement issuance request with this Anchor.
+    pub fn request_endorsement(&self) -> Result<(EndorsementRequest, PendingEndorsement), Error> {
+        let mut rng = SeedRng::new()?;
+        let (state, body) = vole_mole::ihat::issue_request(&self.ihat_context(), &mut rng);
+        Ok((
+            EndorsementRequest { body },
+            PendingEndorsement {
+                config: self.clone(),
+                state,
             },
-            PendingGrant {
-                config: configuration.clone(),
-                phase: GrantPhase::Commitments(count),
-            },
-        )
-    }
-
-    /// Starts issuance under exactly the advertised endorsement policy.
-    /// The endorsement is consumed only on success; errors return it unspent.
-    pub fn request_credential(
-        &self,
-        input: IssuanceInput,
-        configuration: &ModeratorConfig,
-        challenge: &ModeratorChallenge,
-    ) -> Result<(CredentialRequest, PendingIssuance), RequestError> {
-        request(&input, configuration, challenge).map_err(|error| RequestError {
-            error,
-            input: Box::new(input),
-        })
-    }
-
-    /// Consumes the credential immediately, before transmission. Errors return
-    /// it unspent, e.g. `Error::Amount` when the balance cannot cover the cost.
-    pub fn present(
-        &self,
-        credential: Credential,
-        challenge: &CredentialChallenge,
-    ) -> Result<PendingPresentation, PresentError> {
-        present(&credential, challenge).map_err(|error| PresentError { error, credential })
+        ))
     }
 }
 
-fn request(
-    input: &IssuanceInput,
-    configuration: &ModeratorConfig,
-    challenge: &ModeratorChallenge,
-) -> Result<(CredentialRequest, PendingIssuance), Error> {
-    if challenge.endorsement_type != configuration.endorsements.protocol_type() {
-        return Err(Error::Mismatch);
+impl PendingEndorsement {
+    pub fn finalize(self, response: &EndorsementResponse) -> Result<Endorsement, Error> {
+        if response.body.len() != vole_mole::ihat::ISSUE_RESPONSE_BYTES {
+            return Err(Error::Malformed);
+        }
+        let token = self
+            .state
+            .finalize_issue(
+                &self.config.key,
+                &self.config.ihat_context(),
+                &response.body,
+            )
+            .map_err(|_| Error::Endorsement("invalid issue response".into()))?;
+        Ok(Endorsement {
+            config: self.config,
+            token: Box::new(token),
+            presentations: BTreeMap::new(),
+        })
     }
-    let redemption = match (input, &configuration.endorsements) {
-        (IssuanceInput::WithoutEndorsement, EndorsementPolicy::NotRequired) => Vec::new(),
-        (IssuanceInput::Endorsement(endorsement), EndorsementPolicy::Required(set)) => {
-            if endorsement.config.epoch != set.epoch {
-                return Err(Error::Mismatch);
-            }
-            let index = set
+
+    pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let payload = Zeroizing::new(self.state.to_bytes());
+        secret_envelope(5, anchor_fingerprint(&self.config), &*payload)
+    }
+
+    pub fn from_storage_bytes(bytes: &[u8], configuration: &AnchorConfig) -> Result<Self, Error> {
+        let payload = read_secret(bytes, 5, anchor_fingerprint(configuration))?;
+        let state = vole_mole::ihat::PendingToken::from_bytes(payload).ok_or(Error::Malformed)?;
+        Ok(Self {
+            config: configuration.clone(),
+            state,
+        })
+    }
+}
+
+impl Endorsement {
+    pub fn configuration(&self) -> &AnchorConfig {
+        &self.config
+    }
+
+    /// How many more times this endorsement may be presented to `moderator`.
+    pub fn remaining_presentations(&self, moderator: &ModeratorConfig) -> u16 {
+        let EndorsementPolicy::Required(set) = moderator.endorsements() else {
+            return 0;
+        };
+        if set.epoch != self.config.epoch
+            || !set
                 .keys
                 .iter()
-                .position(|key| *key == endorsement.config.key)
-                .ok_or(Error::Mismatch)?;
-            // Redeem consumes its input: redeem a copy so failure leaves the
-            // caller's endorsement intact; success drops the original.
-            let token = ec_ihat::Endorsement::from_bytes(&endorsement.token.to_bytes())?;
-            ec_ihat::redeem(
-                &set.keys,
-                index,
-                token,
-                &set.epoch,
-                REDEMPTION_CONTEXT,
-                &challenge.digest(),
-            )?
-            .to_bytes()
+                .any(|k| k.as_ref() == self.config.key.as_ref())
+        {
+            return 0;
         }
-        _ => return Err(Error::Mismatch),
-    };
-    let (state, request) = act::issue_request(&configuration.params)?;
-    let mut issuance = vec![configuration.key_id[31]];
+        let used = self
+            .presentations
+            .get(&moderator.redemption_context())
+            .copied()
+            .unwrap_or(0);
+        set.presentation_limit().get().saturating_sub(used)
+    }
+
+    /// Presents this endorsement to `moderator` and builds the paired VOLE-ACT
+    /// credential issuance request. Advances the per-Moderator show counter
+    /// only on success.
+    pub fn present(
+        &mut self,
+        moderator: &ModeratorConfig,
+    ) -> Result<(CredentialRequest, PendingIssuance), Error> {
+        let EndorsementPolicy::Required(set) = moderator.endorsements() else {
+            return Err(Error::Mismatch);
+        };
+        if set.epoch != self.config.epoch
+            || !set
+                .keys
+                .iter()
+                .any(|k| k.as_ref() == self.config.key.as_ref())
+        {
+            return Err(Error::Mismatch);
+        }
+        let ctx_red = moderator.redemption_context();
+        let show_index = self.presentations.get(&ctx_red).copied().unwrap_or(0);
+        if show_index >= set.presentation_limit().get() {
+            return Err(Error::Replay);
+        }
+        let (issuance, pending_issuance) = build_issuance(moderator)?;
+        let challenge_digest = canonical_digest(VOLE_ACT, &issuance);
+        let ihat_anchors = set.ihat_anchors();
+        let redeem_cfg = vole_mole::ihat::RedeemConfig::new(
+            &ihat_anchors,
+            set.ihat_context(),
+            ctx_red,
+            set.presentation_limit().get(),
+        )
+        .ok_or(Error::Configuration("invalid presentation limit"))?;
+        let mut rng = SeedRng::new()?;
+        let redeem_req =
+            self.token
+                .redeem_request(&redeem_cfg, &challenge_digest, show_index, &mut rng)?;
+        let mut redemption = Vec::with_capacity(VECTOR_PREFIX + set.epoch.len() + redeem_req.len());
+        put_vector(&mut redemption, &set.epoch);
+        redemption.extend_from_slice(&redeem_req);
+        self.presentations.insert(ctx_red, show_index + 1);
+        Ok((
+            CredentialRequest {
+                endorsement_type: VOLE_IHAT,
+                redemption,
+                issuance,
+            },
+            pending_issuance,
+        ))
+    }
+
+    pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let token = Zeroizing::new(self.token.to_bytes());
+        let count =
+            u16::try_from(self.presentations.len()).expect("presentation map fits in u16 entries");
+        let capacity = vole_mole::ihat::TOKEN_BYTES
+            + 2
+            + usize::from(count) * (vole_mole::ihat::CTX_BYTES + 2);
+        let mut payload = Zeroizing::new(Vec::with_capacity(capacity));
+        payload.extend_from_slice(&*token);
+        payload.extend_from_slice(&count.to_be_bytes());
+        for (ctx_red, used) in &self.presentations {
+            payload.extend_from_slice(ctx_red);
+            payload.extend_from_slice(&used.to_be_bytes());
+        }
+        secret_envelope(3, anchor_fingerprint(&self.config), &payload)
+    }
+
+    pub fn from_storage_bytes(bytes: &[u8], configuration: &AnchorConfig) -> Result<Self, Error> {
+        let mut reader = Reader::trusted(read_secret(bytes, 3, anchor_fingerprint(configuration))?);
+        let token_bytes = reader.take(vole_mole::ihat::TOKEN_BYTES)?;
+        let token = vole_mole::ihat::Token::from_bytes(token_bytes).ok_or(Error::Malformed)?;
+        let count = usize::from(u16::from_be_bytes(reader.array()?));
+        let mut presentations = BTreeMap::new();
+        let mut prev: Option<[u8; vole_mole::ihat::CTX_BYTES]> = None;
+        for _ in 0..count {
+            let ctx_red: [u8; vole_mole::ihat::CTX_BYTES] = reader.array()?;
+            let used = u16::from_be_bytes(reader.array()?);
+            if used == 0 || prev.is_some_and(|p| ctx_red <= p) {
+                return Err(Error::Malformed);
+            }
+            prev = Some(ctx_red);
+            presentations.insert(ctx_red, used);
+        }
+        reader.finish()?;
+        if !token.verify(&configuration.key, &configuration.ihat_context()) {
+            return Err(Error::Endorsement("invalid stored endorsement".into()));
+        }
+        Ok(Self {
+            config: configuration.clone(),
+            token: Box::new(token),
+            presentations,
+        })
+    }
+}
+
+impl ModeratorConfig {
+    /// Starts credential issuance for a Moderator whose policy is `NotRequired`.
+    pub fn request_credential(&self) -> Result<(CredentialRequest, PendingIssuance), Error> {
+        if !matches!(self.endorsements, EndorsementPolicy::NotRequired) {
+            return Err(Error::Mismatch);
+        }
+        let (issuance, pending) = build_issuance(self)?;
+        Ok((
+            CredentialRequest {
+                endorsement_type: NO_ENDORSEMENT,
+                redemption: Vec::new(),
+                issuance,
+            },
+            pending,
+        ))
+    }
+}
+
+fn build_issuance(configuration: &ModeratorConfig) -> Result<(Vec<u8>, PendingIssuance), Error> {
+    let mut rng = SeedRng::new()?;
+    let (state, req) = vole_mole::act::issue_request(&configuration.act_context(), &mut rng);
+    let commitment: [u8; 32] = req[..32]
+        .try_into()
+        .expect("issue request starts with 32B commitment");
+    let mut issuance =
+        Vec::with_capacity(1 + VECTOR_PREFIX + configuration.context.len() + req.len());
+    issuance.push(configuration.key_id[31]);
     put_vector(&mut issuance, &configuration.context);
-    issuance.extend_from_slice(&request.to_bytes());
+    issuance.extend_from_slice(&req);
     Ok((
-        CredentialRequest {
-            endorsement_type: challenge.endorsement_type,
-            redemption,
-            issuance,
-        },
+        issuance,
         PendingIssuance {
             config: Arc::new(configuration.clone()),
             state,
+            commitment,
         },
     ))
 }
 
-fn present(
-    credential: &Credential,
-    challenge: &CredentialChallenge,
-) -> Result<PendingPresentation, Error> {
-    let config = &credential.config;
-    if challenge.context != config.context {
-        return Err(Error::Mismatch);
-    }
-    // ProveSpend consumes its input: spend a copy so failure leaves the
-    // caller's credential intact; success drops the original.
-    let token = act::Credential::from_bytes(&config.params, &credential.token.to_bytes())?;
-    let (state, spend) = act::prove_spend(
-        &config.params,
-        token,
-        &config.credential_context_bytes(),
-        challenge.cost,
-        challenge.allowance,
-        &challenge.digest(),
-    )?;
-    let mut body = config.key_id.to_vec();
-    body.extend_from_slice(&spend.to_bytes());
-    Ok(PendingPresentation {
-        config: Arc::clone(config),
-        state,
-        presentation: CredentialPresentation { body },
-        nullifier: spend.nullifier(),
-    })
-}
-
-impl PendingGrant {
-    /// Secret local state. The host atomically stores this with the exact request.
-    pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut payload = Zeroizing::new(Vec::new());
-        match &self.phase {
-            GrantPhase::Commitments(count) => {
-                payload.push(0);
-                payload.extend_from_slice(&count.get().to_be_bytes());
-            }
-            GrantPhase::Responses(states) => {
-                let states: Vec<_> = states.iter().map(|state| state.to_bytes()).collect();
-                // Reserve before writing secrets: growth could free an unwiped copy.
-                payload.reserve(
-                    1 + states
-                        .iter()
-                        .map(|state| VECTOR_PREFIX + state.len())
-                        .sum::<usize>(),
-                );
-                payload.push(1);
-                for state in states {
-                    put_vector(&mut payload, &state);
-                }
-            }
-        }
-        secret_envelope(5, anchor_fingerprint(&self.config), &payload)
-    }
-
-    /// Reads trusted local storage; restoration never grants permission to reuse state.
-    pub fn from_storage_bytes(bytes: &[u8], configuration: &AnchorConfig) -> Result<Self, Error> {
-        let mut reader = Reader::trusted(read_secret(bytes, 5, anchor_fingerprint(configuration))?);
-        let phase = match reader.take(1)? {
-            [0] => GrantPhase::Commitments(
-                NonZeroU16::new(u16::from_be_bytes(reader.array()?)).ok_or(Error::Malformed)?,
-            ),
-            [1] => {
-                let mut states = Vec::new();
-                while !reader.is_empty() {
-                    states.push(ec_ihat::ClientState::from_bytes(reader.vector()?)?);
-                }
-                if states.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                GrantPhase::Responses(states)
-            }
-            _ => return Err(Error::Malformed),
-        };
-        reader.finish()?;
-        Ok(Self {
-            config: configuration.clone(),
-            phase,
-        })
-    }
-
-    /// Consumes this continuation even on invalid responses. Start a fresh grant
-    /// if the final Anchor response is lost or invalid; one invalid response
-    /// discards the whole batch.
-    pub fn advance(self, response: &EndorsementResponse) -> Result<GrantStep, Error> {
-        let mut reader = Reader::new(&response.body)?;
-        match self.phase {
-            GrantPhase::Commitments(count) => {
-                let session: [u8; 32] = reader.array()?;
-                let commitments = batch(reader.vector()?, COMMITMENT_LENGTH)?;
-                reader.finish()?;
-                if commitments.len() > usize::from(count.get()) {
-                    return Err(Error::Malformed);
-                }
-                let mut states = Vec::with_capacity(commitments.len());
-                let mut challenges = Vec::with_capacity(commitments.len() * CHALLENGE_LENGTH);
-                for commitment in commitments {
-                    let commitment = ec_ihat::CommitMessage::from_bytes(commitment)?;
-                    let (state, challenge) = ec_ihat::challenge(
-                        &self.config.key,
-                        &self.config.epoch,
-                        REDEMPTION_CONTEXT,
-                        &commitment,
-                    )?;
-                    challenges.extend_from_slice(&challenge.to_bytes());
-                    states.push(state);
-                }
-                let mut body = session.to_vec();
-                put_vector(&mut body, &challenges);
-                Ok(GrantStep::Continue {
-                    request: EndorsementRequest { body },
-                    pending: Self {
-                        config: self.config,
-                        phase: GrantPhase::Responses(states),
-                    },
-                })
-            }
-            GrantPhase::Responses(states) => {
-                let responses = batch(reader.vector()?, RESPONSE_LENGTH)?;
-                reader.finish()?;
-                if responses.len() != states.len() {
-                    return Err(Error::Malformed);
-                }
-                states
-                    .into_iter()
-                    .zip(responses)
-                    .map(|(state, response)| {
-                        let response = ec_ihat::ResponseMessage::from_bytes(response)?;
-                        Ok(Endorsement {
-                            config: self.config.clone(),
-                            token: Box::new(ec_ihat::finalize(&self.config.key, state, &response)?),
-                        })
-                    })
-                    .collect::<Result<_, Error>>()
-                    .map(GrantStep::Complete)
-            }
-        }
-    }
-}
-
 impl PendingIssuance {
-    pub fn finish(self, response: &CredentialResponse) -> Result<Credential, Error> {
-        let response = act::IssueResponseMessage::from_bytes(&self.config.params, &response.body)?;
-        let token = act::finalize_issue(
-            &self.config.params,
-            &self.config.key,
-            &self.config.credential_context_bytes(),
-            self.state,
-            &response,
-        )?;
+    pub fn finalize(self, response: &CredentialResponse) -> Result<Credential, Error> {
+        if response.body.len() != vole_mole::act::ISSUE_RESPONSE_BYTES {
+            return Err(Error::Malformed);
+        }
+        let token = self
+            .state
+            .finalize_issue(&self.config.key, &self.config.act_context(), &response.body)
+            .map_err(|_| Error::Credential("invalid issue response".into()))?;
+        if token.balance().is_none() {
+            return Err(Error::Amount);
+        }
         Ok(Credential {
             config: self.config,
             token: Box::new(token),
@@ -377,23 +327,23 @@ impl PendingIssuance {
     }
 
     /// Whether `request` is the one that started this issuance: same Moderator
-    /// key, context and issuance commitment `K`.
-    #[cfg(feature = "browser")]
-    pub(crate) fn binds(&self, request: &CredentialRequest) -> bool {
-        // State is `k || r || K`, the request message `K || pok`.
-        const STATE: usize = <act::ClientIssuanceState>::LENGTH;
-        const MESSAGE: usize = <act::IssueRequestMessage>::LENGTH;
-        const ELEMENT: usize = 3 * STATE - 2 * MESSAGE;
-        let mut prefix = vec![self.config.key_id[31]];
+    /// key, context, and issuance commitment.
+    pub fn binds(&self, request: &CredentialRequest) -> bool {
+        let mut prefix = Vec::with_capacity(1 + VECTOR_PREFIX + self.config.context.len());
+        prefix.push(self.config.key_id[31]);
         put_vector(&mut prefix, &self.config.context);
-        let state = self.state.to_bytes();
-        request.issuance.len() == prefix.len() + MESSAGE
+        request.issuance.len() == prefix.len() + vole_mole::act::ISSUE_REQUEST_BYTES
             && request.issuance.starts_with(&prefix)
-            && request.issuance[prefix.len()..][..ELEMENT] == state[STATE - ELEMENT..]
+            && request.issuance[prefix.len()..][..32] == self.commitment
     }
 
     pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
-        secret_envelope(4, self.config.fingerprint(), &self.state.to_bytes())
+        let state = Zeroizing::new(self.state.to_bytes());
+        let mut payload =
+            Zeroizing::new(Vec::with_capacity(vole_mole::act::PENDING_TOKEN_BYTES + 32));
+        payload.extend_from_slice(&*state);
+        payload.extend_from_slice(&self.commitment);
+        secret_envelope(4, self.config.fingerprint(), &payload)
     }
 
     /// Reads trusted local secret storage, not an HTTP response.
@@ -401,46 +351,98 @@ impl PendingIssuance {
         bytes: &[u8],
         configuration: &ModeratorConfig,
     ) -> Result<Self, Error> {
-        let payload = read_secret(bytes, 4, configuration.fingerprint())?;
-        let state = act::ClientIssuanceState::from_bytes(&configuration.params, payload)?;
+        let mut reader = Reader::trusted(read_secret(bytes, 4, configuration.fingerprint())?);
+        let state = vole_mole::act::PendingToken::from_bytes(
+            reader.take(vole_mole::act::PENDING_TOKEN_BYTES)?,
+        )
+        .ok_or(Error::Malformed)?;
+        let commitment = reader.array()?;
+        reader.finish()?;
         Ok(Self {
             config: Arc::new(configuration.clone()),
             state,
-        })
-    }
-}
-
-impl Endorsement {
-    pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
-        secret_envelope(3, anchor_fingerprint(&self.config), &self.token.to_bytes())
-    }
-
-    pub fn from_storage_bytes(bytes: &[u8], configuration: &AnchorConfig) -> Result<Self, Error> {
-        let payload = read_secret(bytes, 3, anchor_fingerprint(configuration))?;
-        let token = ec_ihat::Endorsement::from_bytes(payload)?;
-        ec_ihat::verify(
-            &configuration.key,
-            &token,
-            &configuration.epoch,
-            REDEMPTION_CONTEXT,
-        )?;
-        Ok(Self {
-            config: configuration.clone(),
-            token: Box::new(token),
+            commitment,
         })
     }
 }
 
 impl Credential {
     pub fn balance(&self) -> u64 {
-        self.token.balance()
+        self.token
+            .balance()
+            .expect("headroom enforced at finalize and load")
     }
+
     pub fn configuration(&self) -> &ModeratorConfig {
         &self.config
     }
 
+    /// Consumes the credential immediately, before transmission. Errors return
+    /// it unspent, e.g. `Error::Amount` when the balance cannot cover `spend`
+    /// or lacks headroom for `max_top_up`.
+    pub fn present(
+        self,
+        challenge: &CredentialChallenge,
+    ) -> Result<PendingPresentation, PresentError> {
+        if challenge.context != self.config.context {
+            return Err(PresentError {
+                error: Error::Mismatch,
+                credential: self,
+            });
+        }
+        let balance = self.balance();
+        if balance < challenge.spend || balance.checked_add(challenge.max_top_up).is_none() {
+            return Err(PresentError {
+                error: Error::Amount,
+                credential: self,
+            });
+        }
+        let mut rng = match SeedRng::new() {
+            Ok(rng) => rng,
+            Err(error) => {
+                return Err(PresentError {
+                    error,
+                    credential: self,
+                });
+            }
+        };
+        let Credential { config, token } = self;
+        let (state, spend_bytes) = match (*token).spend_request(
+            &config.key,
+            &config.act_context(),
+            &challenge.digest(),
+            challenge.spend,
+            &mut rng,
+        ) {
+            Ok(ok) => ok,
+            Err((token, error)) => {
+                return Err(PresentError {
+                    error: error.into(),
+                    credential: Credential {
+                        config,
+                        token: Box::new(token),
+                    },
+                });
+            }
+        };
+        let (nullifier, _) = vole_mole::act::parse_unverified_spend_request(&spend_bytes)
+            .expect("fresh spend request");
+        let mut body = Vec::with_capacity(32 + spend_bytes.len());
+        body.extend_from_slice(&config.key_id);
+        body.extend_from_slice(&spend_bytes);
+        Ok(PendingPresentation {
+            config,
+            state,
+            spend: challenge.spend,
+            max_top_up: challenge.max_top_up,
+            presentation: CredentialPresentation { body },
+            nullifier,
+        })
+    }
+
     pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
-        secret_envelope(1, self.config.fingerprint(), &self.token.to_bytes())
+        let token = Zeroizing::new(self.token.to_bytes());
+        secret_envelope(1, self.config.fingerprint(), &*token)
     }
 
     /// Reads trusted local storage. Decoding is not cryptographic verification.
@@ -450,7 +452,10 @@ impl Credential {
         configuration: &ModeratorConfig,
     ) -> Result<Self, Error> {
         let payload = read_secret(bytes, 1, configuration.fingerprint())?;
-        let token = act::Credential::from_bytes(&configuration.params, payload)?;
+        let token = vole_mole::act::Token::from_bytes(payload).ok_or(Error::Malformed)?;
+        if token.balance().is_none() {
+            return Err(Error::Amount);
+        }
         Ok(Self {
             config: Arc::new(configuration.clone()),
             token: Box::new(token),
@@ -462,58 +467,87 @@ impl PendingPresentation {
     pub fn presentation(&self) -> &CredentialPresentation {
         &self.presentation
     }
+
     pub fn configuration(&self) -> &ModeratorConfig {
         &self.config
     }
 
-    /// Recovers the recorded update from the Redeem & Issue endpoint
-    /// (`configuration().endpoint()`) without resending the protected request.
-    pub fn recovery_handle(&self) -> RecoveryHandle {
-        RecoveryHandle {
-            key_id: self.config.key_id,
-            nullifier: self.nullifier,
-            digest: digest(&self.presentation.body),
-        }
+    pub fn spend(&self) -> u64 {
+        self.spend
     }
 
-    pub fn finish(self, update: &CredentialUpdate) -> Result<CredentialOutcome, UpdateError> {
+    pub fn max_top_up(&self) -> u64 {
+        self.max_top_up
+    }
+
+    /// Recovers the recorded update without resending the protected request.
+    pub fn recovery_handle(&self) -> RecoveryHandle {
+        RecoveryHandle::new(
+            self.config.key_id,
+            self.nullifier,
+            digest(&self.presentation.body),
+        )
+    }
+
+    pub fn finalize(self, update: &CredentialUpdate) -> Result<CredentialOutcome, UpdateError> {
         let Some(response) = &update.response else {
             return Ok(CredentialOutcome::Consumed);
         };
-        // Upstream consumes state on failure. Decode a temporary copy, retaining
-        // the original only if verification fails; successful finish consumes it.
-        let result = (|| {
-            let response = act::RefundMessage::from_bytes(&self.config.params, response)?;
-            let state_bytes = self.state.to_bytes();
-            let state = act::ClientSpendState::from_bytes(&self.config.params, &state_bytes)?;
-            Ok(act::finalize_refund(
-                &self.config.params,
-                &self.config.key,
-                &self.config.credential_context_bytes(),
-                state,
-                &response,
-            )?)
-        })();
-        match result {
-            Ok(token) => Ok(CredentialOutcome::Replaced(Credential {
-                config: self.config,
-                token: Box::new(token),
-            })),
-            Err(error) => Err(UpdateError {
-                error,
+        if response.len() != vole_mole::act::SPEND_RESPONSE_BYTES {
+            return Err(UpdateError {
+                error: Error::Malformed,
                 pending: Box::new(self),
+            });
+        }
+        let refund = u64::from_le_bytes(response[..8].try_into().expect("8 bytes"));
+        if refund > self.spend.saturating_add(self.max_top_up) {
+            return Err(UpdateError {
+                error: Error::Amount,
+                pending: Box::new(self),
+            });
+        }
+        let Self {
+            config,
+            state,
+            spend,
+            max_top_up,
+            presentation,
+            nullifier,
+        } = self;
+        match state.finalize_spend(&config.key, &config.act_context(), response) {
+            Ok(token) => {
+                // `present` checked `balance + max_top_up <= u64::MAX`, so
+                // `(balance - spend) + (spend + max_top_up) <= u64::MAX`.
+                let _ = token.balance().expect("headroom prevents balance overflow");
+                Ok(CredentialOutcome::Replaced(Credential {
+                    config,
+                    token: Box::new(token),
+                }))
+            }
+            Err(state) => Err(UpdateError {
+                error: Error::Credential("invalid spend response".into()),
+                pending: Box::new(Self {
+                    config,
+                    state,
+                    spend,
+                    max_top_up,
+                    presentation,
+                    nullifier,
+                }),
             }),
         }
     }
 
     pub fn to_storage_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let state = self.state.to_bytes();
+        let state = Zeroizing::new(self.state.to_bytes());
         let presentation = self.presentation.to_bytes();
         // Full capacity up front: growth would free an unwiped copy of `state`.
         let mut payload = Zeroizing::new(Vec::with_capacity(
-            2 * VECTOR_PREFIX + state.len() + presentation.len(),
+            vole_mole::act::PENDING_SPEND_BYTES + 8 + 8 + VECTOR_PREFIX + presentation.len(),
         ));
-        put_vector(&mut payload, &state);
+        payload.extend_from_slice(&*state);
+        payload.extend_from_slice(&self.spend.to_be_bytes());
+        payload.extend_from_slice(&self.max_top_up.to_be_bytes());
         put_vector(&mut payload, &presentation);
         secret_envelope(2, self.config.fingerprint(), &payload)
     }
@@ -523,20 +557,30 @@ impl PendingPresentation {
         configuration: &ModeratorConfig,
     ) -> Result<Self, Error> {
         let mut payload = Reader::trusted(read_secret(bytes, 2, configuration.fingerprint())?);
-        let state = act::ClientSpendState::from_bytes(&configuration.params, payload.vector()?)?;
+        let state = vole_mole::act::PendingSpend::from_bytes(
+            payload.take(vole_mole::act::PENDING_SPEND_BYTES)?,
+        )
+        .ok_or(Error::Malformed)?;
+        let spend = u64::from_be_bytes(payload.array()?);
+        let max_top_up = u64::from_be_bytes(payload.array()?);
         let presentation = CredentialPresentation::from_bytes(payload.vector()?)?;
         payload.finish()?;
         let mut body = Reader::new(&presentation.body)?;
         if body.array::<32>()? != configuration.key_id {
             return Err(Error::Mismatch);
         }
-        let spend: act::SpendMessage =
-            act::SpendMessage::from_bytes(&configuration.params, body.rest())?;
+        let (nullifier, parsed_spend) =
+            vole_mole::act::parse_unverified_spend_request(body.rest()).ok_or(Error::Malformed)?;
+        if parsed_spend != spend {
+            return Err(Error::Malformed);
+        }
         Ok(Self {
             config: Arc::new(configuration.clone()),
             state,
+            spend,
+            max_top_up,
             presentation,
-            nullifier: spend.nullifier(),
+            nullifier,
         })
     }
 }
@@ -545,6 +589,14 @@ pub(crate) fn anchor_fingerprint(config: &AnchorConfig) -> [u8; 32] {
     let mut bytes = config.public_key().to_vec();
     put_vector(&mut bytes, &config.epoch);
     digest(&bytes)
+}
+
+fn protocol_for_kind(kind: u8) -> u16 {
+    if matches!(kind, 3 | 5) {
+        VOLE_IHAT
+    } else {
+        VOLE_ACT
+    }
 }
 
 pub(crate) fn secret_envelope(
@@ -556,14 +608,9 @@ pub(crate) fn secret_envelope(
     let mut bytes = Zeroizing::new(Vec::with_capacity(
         5 + 1 + 2 + 32 + VECTOR_PREFIX + secret.len(),
     ));
-    bytes.extend_from_slice(b"GUAC\x02");
+    bytes.extend_from_slice(b"GUAC\x03");
     bytes.push(kind);
-    let protocol = if matches!(kind, 3 | 5 | 6) {
-        EC_IHAT
-    } else {
-        ACT
-    };
-    bytes.extend_from_slice(&protocol.to_be_bytes());
+    bytes.extend_from_slice(&protocol_for_kind(kind).to_be_bytes());
     bytes.extend_from_slice(&fingerprint);
     put_vector(&mut bytes, secret);
     bytes
@@ -571,32 +618,16 @@ pub(crate) fn secret_envelope(
 
 pub(crate) fn read_secret(bytes: &[u8], kind: u8, fingerprint: [u8; 32]) -> Result<&[u8], Error> {
     let mut reader = Reader::trusted(bytes);
-    if reader.take(5)? != b"GUAC\x02" || reader.take(1)? != [kind] {
+    if reader.take(5)? != b"GUAC\x03" || reader.take(1)? != [kind] {
         return Err(Error::Malformed);
     }
-    reader.protocol(&[if matches!(kind, 3 | 5 | 6) {
-        EC_IHAT
-    } else {
-        ACT
-    }])?;
+    reader.protocol(&[protocol_for_kind(kind)])?;
     if reader.array::<32>()? != fingerprint {
         return Err(Error::Mismatch);
     }
     let payload = reader.vector()?;
     reader.finish()?;
     Ok(payload)
-}
-
-impl fmt::Debug for PendingGrant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let phase = match self.phase {
-            GrantPhase::Commitments(_) => "commitments",
-            GrantPhase::Responses(_) => "responses",
-        };
-        f.debug_struct("PendingGrant")
-            .field("phase", &phase)
-            .finish_non_exhaustive()
-    }
 }
 
 macro_rules! redacted_debug {
@@ -610,6 +641,7 @@ macro_rules! redacted_debug {
 }
 
 redacted_debug!(
+    PendingEndorsement,
     Endorsement,
     Credential,
     PendingIssuance,

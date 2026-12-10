@@ -1,8 +1,8 @@
 //! End to end: the `guac` binary and system curl against an in-process Anchor
-//! and Moderator speaking the MOLE HTTP carriage.
+//! and Moderator speaking the MOLE v2 HTTP carriage.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     num::NonZeroU16,
@@ -18,11 +18,13 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use guac::{
     Anchor, AnchorSet, EndorsementPolicy, Moderator, PresentationOutcome, UpdatePolicy,
-    http::{self as mole, Authorization, Challenge, CredentialField},
-    protocol::EndorsementRequest,
-    storage::{MemoryStore, Store},
+    http::{self as mole, SpendChallenge, SpendProof},
+    protocol::{CredentialPresentation, CredentialRequest, EndorsementRequest, RecoveryHandle},
+    storage::MemoryStore,
 };
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 const COST: u64 = 2;
 
@@ -33,9 +35,12 @@ struct Server {
     store: MemoryStore,
     /// Authorization code -> (S256 challenge, redirect URI).
     codes: Mutex<HashMap<String, (String, String)>>,
-    /// Grant route -> verifier owner binding.
-    routes: Mutex<HashMap<String, Option<String>>>,
+    /// One-time spend proofs accepted by `/counter`.
+    valid_proofs: Mutex<HashSet<Vec<u8>>>,
+    /// Held spend proofs -> RecoveryHandle for `/moderator/finalize`.
+    held_proofs: Mutex<HashMap<Vec<u8>, RecoveryHandle>>,
     approval: bool,
+    delayed: AtomicBool,
     counter: AtomicU64,
     plain_hits: AtomicU64,
     lose_next: AtomicBool,
@@ -108,21 +113,22 @@ fn reply(status: u16, headers: &[(&str, String)], body: impl Into<Vec<u8>>) -> R
     )
 }
 
+fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+}
+
 impl Server {
     fn handle(&self, request: Request) -> Option<Reply> {
-        let auth = request
-            .headers
-            .get("authorization")
-            .cloned()
-            .unwrap_or_default();
         let path = request.path.split('?').next().unwrap_or_default();
         Some(match (request.method.as_str(), path) {
             ("GET", "/anchor/config") => {
-                let config = self.anchor.configuration().clone();
-                let mut value = serde_json::json!({
+                let config = self.anchor.configuration();
+                let mut value = json!({
                     "grant-uri": "/anchor/grant",
-                    "endorsement-type": 2,
-                    "ciphersuite": "P256-SHA256",
+                    "endorsement-type": 0x7014,
+                    "ciphersuite": "FAEST-EM-128F-UOV-IP",
                     "anchor-key": B64.encode(config.public_key()),
                     "issuance-epoch": B64.encode(config.epoch()),
                     "unknown-member": true,
@@ -133,185 +139,263 @@ impl Server {
                 reply(200, &[], value.to_string())
             }
             ("POST", "/anchor/grant") => {
-                let guac_auth = request.headers.get("guac-authorization");
-                let verifier = guac_auth.and_then(|h| param(h, "verifier"));
                 mole::check_content_type(
                     request.headers.get("content-type")?,
                     mole::ENDORSEMENT_REQUEST,
                 )
                 .ok()?;
+                if self.approval {
+                    let header = request.headers.get("guac-authorization")?;
+                    let code = param(header, "code")?;
+                    let verifier = param(header, "verifier")?;
+                    let (challenge, redirect) = self.codes.lock().unwrap().remove(&code)?;
+                    if B64.encode(Sha256::digest(verifier.as_bytes())) != challenge
+                        || param(header, "redirect-uri")? != redirect
+                    {
+                        return Some(reply(403, &[], "bad authorization"));
+                    }
+                }
                 let message = EndorsementRequest::from_bytes(&request.body).ok()?;
-                let route = match request.headers.get("x-guac-grant") {
-                    None => {
-                        if self.approval {
-                            let header = guac_auth?;
-                            let code = param(header, "code")?;
-                            let (challenge, redirect) = self.codes.lock().unwrap().remove(&code)?;
-                            let verifier = verifier.clone()?;
-                            if B64.encode(Sha256::digest(verifier.as_bytes())) != challenge
-                                || param(header, "redirect-uri")? != redirect
-                            {
-                                return Some(reply(403, &[], "bad authorization"));
-                            }
-                        }
-                        let route = format!("{:032x}", now() ^ rand_u64());
-                        self.routes.lock().unwrap().insert(route.clone(), verifier);
-                        route
-                    }
-                    Some(route) => {
-                        if self.routes.lock().unwrap().remove(route) != Some(verifier) {
-                            return Some(reply(409, &[], "grant expired or consumed"));
-                        }
-                        route.clone()
-                    }
-                };
-                let response = self
-                    .anchor
-                    .grant(&self.store, &message, now(), now() + 60, NonZeroU16::MAX)
-                    .ok()?;
+                let response = self.anchor.issue(&message).ok()?;
                 reply(
                     200,
-                    &[
-                        ("X-Guac-Grant", route),
-                        ("Content-Type", mole::ENDORSEMENT_RESPONSE.into()),
-                    ],
+                    &[("Content-Type", mole::ENDORSEMENT_RESPONSE.into())],
                     response.to_bytes(),
                 )
             }
             ("GET", "/moderator/config") => {
                 let c = self.moderator.configuration();
-                let anchor = self.anchor.configuration().clone();
-                reply(200, &[], serde_json::json!({
-                    "issuance-uri": c.endpoint().as_str(),
-                    "credential-keys": [
-                        { "credential-type": 1, "ciphersuite": "unknown" },
-                        { "credential-type": 1, "credential-key": B64.encode(c.public_key()), "ciphersuite": "P256-SHA256",
-                          "balance-width": c.balance_bits(), "credential-context": B64.encode(c.credential_context()), "result-retention": 60 },
-                    ],
-                    "endorsements": [
-                        { "endorsement-type": 99 },
-                        { "endorsement-type": 2, "ciphersuite": "P256-SHA256", "issuance-epoch": B64.encode(anchor.epoch()),
-                          "anchor-set": [B64.encode(anchor.public_key())] },
-                    ],
-                }).to_string())
+                let anchor = self.anchor.configuration();
+                reply(
+                    200,
+                    &[],
+                    json!({
+                        "issuance-uri": c.endpoint().as_str(),
+                        "present-uri": format!("{}/moderator/present", self.origin),
+                        "finalize-uri": format!("{}/moderator/finalize", self.origin),
+                        "credential-keys": [
+                            { "credential-type": 0x7015, "ciphersuite": "unknown" },
+                            {
+                                "credential-type": 0x7015,
+                                "ciphersuite": "FAEST-EM-128F-UOV-IP",
+                                "credential-key": B64.encode(c.public_key()),
+                                "credential-context": B64.encode(c.credential_context()),
+                                "result-retention": 60
+                            },
+                        ],
+                        "endorsements": [
+                            { "endorsement-type": 99 },
+                            {
+                                "endorsement-type": 0x7014,
+                                "ciphersuite": "FAEST-EM-128F-UOV-IP",
+                                "issuance-epoch": B64.encode(anchor.epoch()),
+                                "anchor-set": [B64.encode(anchor.public_key())],
+                                "presentation-limit": 2
+                            },
+                        ],
+                    })
+                    .to_string(),
+                )
             }
             ("POST", "/moderator/issue") => {
-                let fresh = || {
-                    let challenge = self.moderator.redemption_challenge(now()).unwrap();
-                    reply(
-                        401,
-                        &[(
-                            "WWW-Authenticate",
-                            format!("{}, realm=\"moderator\"", Challenge::Redeem(challenge)),
-                        )],
-                        "",
-                    )
-                };
-                let credential = |field: CredentialField| {
-                    vec![
-                        ("Mole-Credential", field.to_string()),
-                        ("Cache-Control", "no-store".into()),
-                    ]
-                };
-                match Authorization::parse(&auth).ok()? {
-                    None => fresh(),
-                    Some(Authorization::Recover(handle)) => {
-                        assert!(request.body.is_empty());
-                        match self.moderator.recover(&self.store, &handle, now()) {
-                            Ok(update) => {
-                                reply(200, &credential(CredentialField::Update(update)), "")
-                            }
-                            Err(_) => reply(404, &[], ""),
-                        }
-                    }
-                    Some(Authorization::Present(_)) => reply(400, &[], ""),
-                    Some(Authorization::Issue(request)) => match self
-                        .moderator
-                        .prepare_issuance(&request, 8, now())
-                        .and_then(|issuance| {
-                            if let Some(id) = issuance.replay_id()
-                                && !self.store.insert_redemption(id)?
-                            {
-                                return Err(guac::Error::Replay);
-                            }
-                            Ok(issuance.into_response())
-                        }) {
-                        Ok(response) => {
-                            reply(200, &credential(CredentialField::Response(response)), "")
-                        }
-                        Err(_) => fresh(),
-                    },
+                mole::check_content_type(
+                    request.headers.get("content-type")?,
+                    mole::CREDENTIAL_REQUEST,
+                )
+                .ok()?;
+                let cred_req = CredentialRequest::from_bytes(&request.body).ok()?;
+                match self.moderator.issue(&self.store, &cred_req, 8, now()) {
+                    Ok(outcome) => reply(
+                        200,
+                        &[
+                            ("Content-Type", mole::CREDENTIAL_RESPONSE.into()),
+                            ("Cache-Control", "no-store".into()),
+                        ],
+                        outcome.into_response().to_bytes(),
+                    ),
+                    Err(e) => reply(401, &[], format!("{e}")),
                 }
+            }
+            ("POST", "/moderator/present") => {
+                let value: Value = serde_json::from_slice(&request.body).ok()?;
+                let spend = value.get("spend")?.as_u64()?;
+                let max_top_up = value.get("max_top_up")?.as_u64()?;
+                let pres_bytes = B64.decode(value.get("presentation")?.as_str()?).ok()?;
+                let presentation = CredentialPresentation::from_bytes(&pres_bytes).ok()?;
+                let binding = format!("POST {}/counter", self.origin);
+                if self.slow.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                if self.delayed.load(Ordering::SeqCst) {
+                    let (nullifier, _) = self
+                        .moderator
+                        .configuration()
+                        .parse_presentation(&presentation)
+                        .ok()?;
+                    let handle = RecoveryHandle::new(
+                        self.moderator.configuration().key_id(),
+                        nullifier,
+                        Sha256::digest(&pres_bytes).into(),
+                    );
+                    let outcome = self.moderator.hold(
+                        &self.store,
+                        &presentation,
+                        spend,
+                        max_top_up,
+                        binding.as_bytes(),
+                        now(),
+                    );
+                    match outcome {
+                        Ok(PresentationOutcome::Accepted(None)) => {
+                            let proof = rand_bytes(16);
+                            self.valid_proofs.lock().unwrap().insert(proof.clone());
+                            self.held_proofs
+                                .lock()
+                                .unwrap()
+                                .insert(proof.clone(), handle);
+                            reply(
+                                200,
+                                &[("Content-Type", "application/json".into())],
+                                json!({ "spend_proof": B64.encode(&proof) }).to_string(),
+                            )
+                        }
+                        Ok(PresentationOutcome::Recovered(Some(update))) => reply(
+                            409,
+                            &[("Content-Type", "application/json".into())],
+                            json!({ "update": B64.encode(update.to_bytes()) }).to_string(),
+                        ),
+                        Ok(PresentationOutcome::Recovered(None)) => reply(409, &[], "still held"),
+                        _ => reply(401, &[], "invalid presentation"),
+                    }
+                } else {
+                    let outcome = self.moderator.process(
+                        &self.store,
+                        &presentation,
+                        spend,
+                        max_top_up,
+                        binding.as_bytes(),
+                        UpdatePolicy::Refund(1),
+                        now(),
+                    );
+                    match outcome {
+                        Ok(PresentationOutcome::Accepted(Some(update))) => {
+                            if self.lose_next.swap(false, Ordering::SeqCst) {
+                                return None; // Committed in store, response lost.
+                            }
+                            let proof = rand_bytes(16);
+                            self.valid_proofs.lock().unwrap().insert(proof.clone());
+                            reply(
+                                200,
+                                &[("Content-Type", "application/json".into())],
+                                json!({
+                                    "spend_proof": B64.encode(&proof),
+                                    "update": B64.encode(update.to_bytes()),
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Ok(PresentationOutcome::Recovered(Some(update))) => reply(
+                            409,
+                            &[("Content-Type", "application/json".into())],
+                            json!({ "update": B64.encode(update.to_bytes()) }).to_string(),
+                        ),
+                        _ => reply(401, &[], "invalid presentation"),
+                    }
+                }
+            }
+            ("POST", "/moderator/finalize") => {
+                let ct = request
+                    .headers
+                    .get("content-type")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if ct.eq_ignore_ascii_case("application/mole-recovery-request") {
+                    let handle = RecoveryHandle::from_bytes(&request.body).ok()?;
+                    return Some(match self.moderator.recover(&self.store, &handle, now()) {
+                        Ok(Some(update)) => reply(
+                            200,
+                            &[
+                                ("Content-Type", mole::CREDENTIAL_UPDATE.into()),
+                                ("Cache-Control", "no-store".into()),
+                            ],
+                            update.to_bytes(),
+                        ),
+                        _ => reply(404, &[], ""),
+                    });
+                }
+                let value: Value = serde_json::from_slice(&request.body).ok()?;
+                let proof = B64.decode(value.get("spend_proof")?.as_str()?).ok()?;
+                let close_context = value
+                    .get("close_context")
+                    .and_then(Value::as_str)
+                    .and_then(|s| B64.decode(s).ok());
+                let handle = *self.held_proofs.lock().unwrap().get(&proof)?;
+                let refund = if close_context.as_deref() == Some(b"refund=1") {
+                    1
+                } else {
+                    0
+                };
+                let update = self
+                    .moderator
+                    .finalize_held(&self.store, &handle, UpdatePolicy::Refund(refund), now())
+                    .ok()?;
+                if self.lose_next.swap(false, Ordering::SeqCst) {
+                    return None; // Settled in store, response lost.
+                }
+                reply(
+                    200,
+                    &[
+                        ("Content-Type", mole::CREDENTIAL_UPDATE.into()),
+                        ("Cache-Control", "no-store".into()),
+                    ],
+                    update.to_bytes(),
+                )
             }
             ("POST", "/counter") => {
                 let binding = format!("POST {}/counter", self.origin);
                 let fresh = || {
-                    let challenge = self
+                    let cc = self
                         .moderator
-                        .presentation_challenge(COST, 0, binding.as_bytes(), now())
+                        .challenge(COST, 0, binding.as_bytes(), now())
                         .unwrap();
+                    let sc = SpendChallenge::new(
+                        self.moderator.configuration().endpoint().clone(),
+                        Url::parse(&format!("{}/counter", self.origin)).unwrap(),
+                        cc.spend(),
+                        cc.max_top_up(),
+                        cc.spend_context().to_vec(),
+                    )
+                    .unwrap();
                     reply(
                         401,
                         &[
-                            ("WWW-Authenticate", "Mole endorse-0002=\"\"".into()),
-                            (
-                                "WWW-Authenticate",
-                                Challenge::Present(challenge).to_string(),
-                            ),
+                            ("WWW-Authenticate", "Mole 0".into()),
+                            ("Mole-Spend-Challenge", sc.to_string()),
                         ],
                         "{\"error\":\"pay\"}",
                     )
                 };
-                let Some(Authorization::Present(presentation)) =
-                    Authorization::parse(&auth).ok()?
-                else {
+                let Some(raw) = request.headers.get("mole-spend-proof") else {
                     return Some(fresh());
                 };
+                let Ok(sp) = SpendProof::parse(raw) else {
+                    return Some(fresh());
+                };
+                if !self.valid_proofs.lock().unwrap().remove(sp.proof()) {
+                    return Some(fresh());
+                }
                 assert_eq!(
                     request.body, b"payload",
                     "the saved body must be replayed unchanged"
                 );
-                if self.slow.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1500));
+                let count = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut headers = vec![("Cache-Control", "no-store".into())];
+                if self.delayed.load(Ordering::SeqCst) {
+                    let reply_proof =
+                        SpendProof::new(sp.proof().to_vec(), Some(b"refund=1".to_vec())).unwrap();
+                    headers.push(("Mole-Spend-Proof", reply_proof.to_string()));
                 }
-                let outcome = self.moderator.process(
-                    &self.store,
-                    &presentation,
-                    COST,
-                    0,
-                    binding.as_bytes(),
-                    UpdatePolicy::ReturnCredits(1),
-                    now(),
-                );
-                let (status, body) = match &outcome {
-                    Ok(PresentationOutcome::Accepted(_)) => (
-                        200,
-                        format!(
-                            "{{\"counter\":{}}}",
-                            self.counter.fetch_add(1, Ordering::SeqCst) + 1
-                        ),
-                    ),
-                    Ok(PresentationOutcome::Recovered(_)) => (
-                        409,
-                        "{\"error\":\"presentation already accepted\"}".to_owned(),
-                    ),
-                    Err(_) => return Some(fresh()),
-                };
-                if self.lose_next.swap(false, Ordering::SeqCst) {
-                    return None; // Accepted and committed, but the response is lost.
-                }
-                let update = outcome.ok()?.update().clone();
-                reply(
-                    status,
-                    &[
-                        (
-                            "Mole-Credential",
-                            CredentialField::Update(update).to_string(),
-                        ),
-                        ("Cache-Control", "no-store".into()),
-                    ],
-                    body,
-                )
+                reply(200, &headers, format!("{{\"counter\":{count}}}"))
             }
             ("GET", "/plain") => {
                 self.plain_hits.fetch_add(1, Ordering::SeqCst);
@@ -322,20 +406,17 @@ impl Server {
     }
 }
 
-fn rand_u64() -> u64 {
-    let mut bytes = [0; 8];
-    getrandom::fill(&mut bytes).unwrap();
-    u64::from_le_bytes(bytes)
-}
-
 fn serve(approval: bool) -> Arc<Server> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let anchor = Anchor::generate(b"epoch-1".to_vec()).unwrap();
-    let set = AnchorSet::new(&[anchor.configuration().clone()]).unwrap();
+    let set = AnchorSet::new(
+        &[anchor.configuration().clone()],
+        NonZeroU16::new(2).unwrap(),
+    )
+    .unwrap();
     let moderator = Moderator::generate(
         &format!("{origin}/moderator/issue"),
-        4,
         b"test".to_vec(),
         EndorsementPolicy::Required(set),
         60,
@@ -347,8 +428,10 @@ fn serve(approval: bool) -> Arc<Server> {
         moderator,
         store: MemoryStore::default(),
         codes: Mutex::default(),
-        routes: Mutex::default(),
+        valid_proofs: Mutex::default(),
+        held_proofs: Mutex::default(),
         approval,
+        delayed: AtomicBool::new(false),
         counter: AtomicU64::new(0),
         plain_hits: AtomicU64::new(0),
         lose_next: AtomicBool::new(false),
@@ -424,7 +507,7 @@ fn non_utf8_state_path_keeps_database_private() {
 }
 
 fn balance(home: &Path, name: &str) -> u64 {
-    let value: serde_json::Value =
+    let value: Value =
         serde_json::from_str(&ok(home, &["--json", "credential", "show", name])).unwrap();
     value["balance"].as_u64().unwrap()
 }
@@ -548,10 +631,45 @@ fn endorse_issue_spend_recover() {
         .trim(),
         "c: 8 credits"
     );
+
+    // Multi-use endorsement stays saved and can issue a second credential (presentation_limit = 2).
     assert!(
-        !run(home, &["endorsement", "show", &id]).status.success(),
-        "endorsement consumed by issuance"
+        run(home, &["endorsement", "show", &id]).status.success(),
+        "multi-use endorsement stays stored after issuance"
     );
+    assert_eq!(
+        ok(
+            home,
+            &[
+                "credential",
+                "issue",
+                "--moderator",
+                "m",
+                "--endorsement",
+                &id,
+                "--as",
+                "c2"
+            ]
+        )
+        .trim(),
+        "c2: 8 credits"
+    );
+    // Exhausted after presentation_limit = 2.
+    let exhausted = run(
+        home,
+        &[
+            "credential",
+            "issue",
+            "--moderator",
+            "m",
+            "--endorsement",
+            &id,
+            "--as",
+            "c3",
+        ],
+    );
+    assert!(!exhausted.status.success());
+    assert!(String::from_utf8_lossy(&exhausted.stderr).contains("no remaining presentations"));
 
     let body = home.join("body");
     #[cfg(unix)]
@@ -640,7 +758,7 @@ fn endorse_issue_spend_recover() {
     assert_eq!(server.plain_hits.load(Ordering::SeqCst), 1);
     assert_eq!(balance(home, "c"), 7);
 
-    // Lost response: credits stay pending; the saved request recovers them.
+    // Lost `/present` response: credits stay pending; `pending retry` recovers via 409.
     server.lose_next.store(true, Ordering::SeqCst);
     let lost = run(home, &spend);
     assert_eq!(
@@ -650,8 +768,7 @@ fn endorse_issue_spend_recover() {
         String::from_utf8_lossy(&lost.stderr)
     );
     std::fs::write(&body, "changed after the fact").unwrap();
-    let pending: serde_json::Value =
-        serde_json::from_str(&ok(home, &["--json", "pending", "list"])).unwrap();
+    let pending: Value = serde_json::from_str(&ok(home, &["--json", "pending", "list"])).unwrap();
     let op = pending[0]["id"].as_str().unwrap().to_owned();
     assert_eq!(pending[0]["kind"], "presentation");
     assert!(
@@ -665,22 +782,17 @@ fn endorse_issue_spend_recover() {
         String::from_utf8_lossy(&retried.stderr)
     );
     assert!(String::from_utf8_lossy(&retried.stderr).contains("original response is unavailable"));
-    assert_eq!(
-        server.counter.load(Ordering::SeqCst),
-        2,
-        "recovery never repeats the operation"
-    );
+    assert_eq!(server.counter.load(Ordering::SeqCst), 1);
     assert_eq!(balance(home, "c"), 6);
     std::fs::write(&body, "payload").unwrap();
 
-    // Lost response, lookup-only recovery: no request is resent.
+    // Lost `/present` response, lookup-only recovery (`pending recover`): no request is resent.
     server.lose_next.store(true, Ordering::SeqCst);
     assert_eq!(run(home, &spend).status.code(), Some(75));
-    let pending: serde_json::Value =
-        serde_json::from_str(&ok(home, &["--json", "pending", "list"])).unwrap();
+    let pending: Value = serde_json::from_str(&ok(home, &["--json", "pending", "list"])).unwrap();
     let op = pending[0]["id"].as_str().unwrap().to_owned();
     ok(home, &["pending", "recover", &op]);
-    assert_eq!(server.counter.load(Ordering::SeqCst), 3);
+    assert_eq!(server.counter.load(Ordering::SeqCst), 1);
     assert_eq!(balance(home, "c"), 5);
 
     // Two processes cannot spend one credential.
@@ -698,16 +810,41 @@ fn endorse_issue_spend_recover() {
         .into_iter()
         .map(|c| c.wait_with_output().unwrap())
         .collect();
+    server.slow.store(false, Ordering::SeqCst);
     assert_eq!(
         results.iter().filter(|o| o.status.success()).count(),
         1,
         "{results:?}"
     );
-    assert_eq!(server.counter.load(Ordering::SeqCst), 4);
+    assert_eq!(server.counter.load(Ordering::SeqCst), 2);
     assert_eq!(balance(home, "c"), 4);
 
-    let status: serde_json::Value = serde_json::from_str(&ok(home, &["--json", "status"])).unwrap();
-    assert_eq!(status["credentials"][0]["balance"], 4);
+    // Delayed settlement: `/present` holds -> Origin returns `close_context` -> `/finalize` refunds 1.
+    server.delayed.store(true, Ordering::SeqCst);
+    assert_eq!(ok(home, &spend), "{\"counter\":3}");
+    assert_eq!(balance(home, "c"), 3);
+
+    // Delayed settlement with lost `/finalize` response -> recover via `pending recover`.
+    server.lose_next.store(true, Ordering::SeqCst);
+    assert_eq!(run(home, &spend).status.code(), Some(75));
+    assert_eq!(server.counter.load(Ordering::SeqCst), 4);
+    let pending: Value = serde_json::from_str(&ok(home, &["--json", "pending", "list"])).unwrap();
+    let op = pending[0]["id"].as_str().unwrap().to_owned();
+    ok(home, &["pending", "recover", &op]);
+    assert_eq!(balance(home, "c"), 2);
+
+    // Spend down to 1 credit, then verify insufficient balance is rejected before spending.
+    assert_eq!(ok(home, &spend), "{\"counter\":5}");
+    assert_eq!(balance(home, "c"), 1);
+    let insufficient = run(home, &spend);
+    assert!(!insufficient.status.success());
+    assert!(
+        String::from_utf8_lossy(&insufficient.stderr)
+            .contains("has 1 credits; this request costs 2")
+    );
+    assert_eq!(balance(home, "c"), 1);
+
+    let status: Value = serde_json::from_str(&ok(home, &["--json", "status"])).unwrap();
     assert_eq!(status["pending"].as_array().unwrap().len(), 0);
 }
 

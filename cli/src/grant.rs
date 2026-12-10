@@ -1,20 +1,18 @@
-//! Anchor endorsement: optional browser approval, then two grant exchanges.
+//! Anchor endorsement: optional browser approval, then a 1-RTT VOLE-IHAT exchange.
 //!
 //! Browser approval is OAuth-shaped (RFC 8252 native app, loopback redirect,
 //! S256 PKCE, RFC 7636). The authorization code is not exchanged for a token:
-//! it authorizes exactly one grant session, presented with its verifier on the
-//! opening grant request. The verifier also binds the session's second
-//! exchange. Approval UI, Google sign-in, and Turnstile stay in the browser.
+//! it authorizes one endorsement request, presented with its verifier.
+//! Approval UI, Google sign-in, and Turnstile stay in the browser.
 
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    num::NonZeroU16,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
-use guac::{Client, GrantStep, PendingGrant, protocol::EndorsementResponse};
+use guac::{PendingEndorsement, protocol::EndorsementResponse};
 use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
@@ -31,7 +29,6 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct Options {
     pub open_browser: bool,
     pub interactive: bool,
-    pub count: NonZeroU16,
 }
 
 /// An approved, unexchanged authorization code.
@@ -47,61 +44,38 @@ pub fn request(
     directory: AnchorDirectory,
     options: &Options,
     out: &Output,
-) -> Result<Vec<String>> {
+) -> Result<String> {
     let config = directory.anchor.config()?;
     let approval = match &directory.authorization_uri {
         Some(uri) => Some(approve(uri, options, out)?),
         None => None,
     };
-    let (request, pending) = Client.start_grant(&config, options.count);
-    let mut headers = vec![format!("Content-Type: {}", guac::http::ENDORSEMENT_REQUEST)];
-    if let Some(a) = &approval {
-        headers.push(format!(
-            "Guac-Authorization: code=\"{}\", verifier=\"{}\", redirect-uri=\"{}\"",
+    let approval_header = approval.map(|a| {
+        format!(
+            "code=\"{}\", verifier=\"{}\", redirect-uri=\"{}\"",
             a.code, a.verifier, a.redirect_uri
-        ));
-    }
-    out.progress("Exchanging with the Anchor…");
-    let response = http::request(
-        "POST",
-        &directory.grant_uri,
-        directory.access,
-        &headers,
-        Some(&request.to_bytes()),
-    )?;
-    if response.head.status != 200 {
-        bail!(
-            "Anchor refused the grant (HTTP {}): {}",
-            response.head.status,
-            String::from_utf8_lossy(&response.body).trim()
-        );
-    }
-    let route = response
-        .head
-        .first("x-guac-grant")
-        .context("Anchor omitted its grant route (X-Guac-Grant)")?
-        .to_owned();
-    let step = pending.advance(&grant_response(&response)?)?;
-    let GrantStep::Continue { request, pending } = step else {
-        bail!("Anchor completed the grant in one exchange; unsupported");
-    };
+        )
+    });
+    let (request, pending) = config.request_endorsement()?;
     let row = PendingRow {
         id: hex_id("op")?,
-        record: Pending::Grant {
+        record: Pending::Endorsement {
             anchor: anchor.to_owned(),
             directory,
-            route,
-            verifier: approval.map(|a| a.verifier),
+            approval_header,
             request: request.to_bytes(),
         },
         secret: pending.to_storage_bytes(),
         created_at: store::now(),
     };
-    store.transition(None, Some(Put::Pending(&row)))?;
+    store
+        .transition(None, Some(Put::Pending(&row)))
+        .context("cannot save the pending endorsement request; nothing was sent")?;
+    out.progress("Requesting endorsement from the Anchor…");
     finish(store, &row.id)
 }
 
-fn grant_response(response: &http::Response) -> Result<EndorsementResponse> {
+fn endorsement_response(response: &http::Response) -> Result<EndorsementResponse> {
     guac::http::check_content_type(
         response.head.first("content-type").unwrap_or(""),
         guac::http::ENDORSEMENT_RESPONSE,
@@ -110,30 +84,26 @@ fn grant_response(response: &http::Response) -> Result<EndorsementResponse> {
     Ok(EndorsementResponse::from_bytes(&response.body)?)
 }
 
-/// Sends the saved second exchange; stores the endorsements on success.
-pub fn finish(store: &mut Store, id: &str) -> Result<Vec<String>> {
+/// Sends the saved 1-RTT endorsement request; stores the endorsement on success.
+pub fn finish(store: &mut Store, id: &str) -> Result<String> {
     exchange(store, id).map_err(|e| held(id, e))
 }
 
-fn exchange(store: &mut Store, id: &str) -> Result<Vec<String>> {
+fn exchange(store: &mut Store, id: &str) -> Result<String> {
     let row = store.pending(id)?;
-    let Pending::Grant {
+    let Pending::Endorsement {
         anchor,
         directory,
-        route,
-        verifier,
+        approval_header,
         request,
     } = &row.record
     else {
-        bail!("`{id}` is not a grant");
+        bail!("`{id}` is not an endorsement request");
     };
-    let pending = PendingGrant::from_storage_bytes(&row.secret, &directory.anchor.config()?)?;
-    let mut headers = vec![
-        format!("Content-Type: {}", guac::http::ENDORSEMENT_REQUEST),
-        format!("X-Guac-Grant: {route}"),
-    ];
-    if let Some(verifier) = verifier {
-        headers.push(format!("Guac-Authorization: verifier=\"{verifier}\""));
+    let pending = PendingEndorsement::from_storage_bytes(&row.secret, &directory.anchor.config()?)?;
+    let mut headers = vec![format!("Content-Type: {}", guac::http::ENDORSEMENT_REQUEST)];
+    if let Some(header) = approval_header {
+        headers.push(format!("Guac-Authorization: {header}"));
     }
     let response = http::request(
         "POST",
@@ -144,34 +114,27 @@ fn exchange(store: &mut Store, id: &str) -> Result<Vec<String>> {
     )?;
     if response.head.status != 200 {
         bail!(
-            "Anchor refused the exchange (HTTP {}): {}; expired or consumed grants cannot resume",
+            "Anchor refused the endorsement (HTTP {}): {}",
             response.head.status,
             String::from_utf8_lossy(&response.body).trim()
         );
     }
-    let step = pending
-        .advance(&grant_response(&response)?)
+    let token = pending
+        .finalize(&endorsement_response(&response)?)
         .context("invalid Anchor response")?;
-    let GrantStep::Complete(granted) = step else {
-        bail!("Anchor asked for a third exchange; unsupported");
+    let endorsement_id = hex_id("end")?;
+    let endorsement = Endorsement {
+        id: endorsement_id.clone(),
+        anchor: anchor.clone(),
+        directory: directory.clone(),
+        secret: token.to_storage_bytes(),
+        created_at: store::now(),
     };
-    let endorsements = granted
-        .iter()
-        .map(|endorsement| {
-            Ok(Endorsement {
-                id: hex_id("end")?,
-                anchor: anchor.clone(),
-                directory: directory.clone(),
-                secret: endorsement.to_storage_bytes(),
-                created_at: store::now(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
     store.transition(
         Some(Take::Pending(id)),
-        Some(Put::Endorsements(&endorsements)),
+        Some(Put::Endorsements(&[endorsement])),
     )?;
-    Ok(endorsements.into_iter().map(|e| e.id).collect())
+    Ok(endorsement_id)
 }
 
 fn approve(authorization_uri: &Url, options: &Options, out: &Output) -> Result<Approval> {

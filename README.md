@@ -1,19 +1,22 @@
 # 🥑 guac --- a MOLE implementation
 
-Rust implementation of MOLE (Moderation of unLinkable Endorsements) [architecture](https://datatracker.ietf.org/doc/draft-jms-mole-architecture/), [protocol](https://datatracker.ietf.org/doc/draft-jms-mole-transport/), and [HTTP transport](https://datatracker.ietf.org/doc/draft-jms-mole-http-transport/).
+Rust implementation of MOLE (Moderation of unLinkable Endorsements) [architecture](https://datatracker.ietf.org/doc/draft-jms-mole-architecture/), [protocol](https://datatracker.ietf.org/doc/draft-jms-mole-transport/), and [HTTP transport](https://datatracker.ietf.org/doc/draft-jms-mole-http-transport/) over `vole-mole-rs` (`FAEST-EM-128F-UOV-IP`).
 
-Anchors vouch for a Client with [EC-IHAT](https://datatracker.ietf.org/doc/draft-ladd-mole-ec-ihat/) endorsements. Moderators turn them into [EC-ACT](https://datatracker.ietf.org/doc/draft-schlesinger-mole-ec-act/) credit tokens, which Clients spend without being linked across requests.
+Anchors vouch for a Client with 1-RTT, late-bound, multishow VOLE-IHAT endorsements. Moderators turn them into VOLE-ACT credit tokens, which Clients spend without being linked across requests.
 
 > [!WARNING]
 > Experimental. APIs and wire formats will change as the specifications evolve.
-> EC-ACTv1 is incompatible with the earlier ACTv1 revision. The same Moderator
-> seed derives a different public key. Upgrade Clients and Moderators together,
-> publish the new Moderator configuration, and reissue affected credentials.
+> VOLE-IHAT / VOLE-ACT is incompatible with earlier EC-IHAT / EC-ACT revisions.
+> Upgrade Clients, Anchors, and Moderators together, generate new 32-byte key
+> seeds, publish updated configurations, and reissue endorsements and credentials.
 
 ## Features
 
-- Client, Anchor and Moderator roles
-- Credentials spend credits, get change back, and recover a lost update
+- Client, Anchor, Verifier, and Moderator roles
+- 1-RTT stateless Anchor issuance (no server-side grant store) and late-bound multishow endorsements
+- 2-stage public verification (`Verifier` / `VerifiedPresentation`) with immediate (`Moderator::process`) or delayed (`Moderator::hold` / `Moderator::finalize_held`) settlement
+- Credentials spend credits, receive refunds/top-ups, and recover lost updates
+- v2 HTTP carriage (`Mole-Spend-Challenge`, `Mole-Spend-Proof`, and typed request/response media types)
 - Bring your own I/O: guac handles bytes, you pick the HTTP client, storage and clock
 - Browser client through wasm-bindgen (`browser` feature)
 
@@ -32,47 +35,40 @@ A Moderator issues a credential with 8 credits to a Client that needs no endorse
 
 ```rust
 use guac::{
-    Client, EndorsementPolicy, IssuanceInput, Moderator, PresentationOutcome, UpdatePolicy,
-    storage::MemoryStore,
+    EndorsementPolicy, Moderator, PresentationOutcome, UpdatePolicy, storage::MemoryStore,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client;
     let moderator = Moderator::generate(
         "https://moderator.example/",
-        4,                    // balance bits
-        b"demo-1".to_vec(),   // credential context
+        b"demo-1".to_vec(), // credential context
         EndorsementPolicy::NotRequired,
-        60,                   // update retention, seconds
+        60,                 // update retention, seconds
     )?;
     let store = MemoryStore::default();
 
     // Issuance: 8 credits.
-    let challenge = moderator.redemption_challenge(0)?;
-    let (request, pending) = client.request_credential(
-        IssuanceInput::WithoutEndorsement,
-        moderator.configuration(),
-        &challenge,
-    )?;
-    let response = moderator.issue(&store, &request, 8, 0)?;
-    let credential = pending.finish(&response)?;
+    let (request, pending) = moderator.configuration().request_credential()?;
+    let outcome = moderator.issue(&store, &request, 8, 0)?;
+    let credential = pending.finalize(outcome.response())?;
 
-    // Presentation: cost 2, bound to the protected request.
-    let challenge = moderator.presentation_challenge(2, 0, b"POST /op", 0)?;
-    let pending = client.present(credential, &challenge)?;
+    // Presentation: spend 2, bound to the protected request.
+    let challenge = moderator.challenge(2, 0, b"POST /op", 0)?;
+    let pending = credential.present(&challenge)?;
     let result = moderator.process(
         &store,
         pending.presentation(),
         2,
         0,
         b"POST /op",
-        UpdatePolicy::ReturnCredits(1),
+        UpdatePolicy::Refund(1),
         0,
     )?;
     if let PresentationOutcome::Accepted(_) = &result {
         // Perform the protected operation. `Recovered` never authorizes it.
     }
-    let _credential = pending.finish(result.update())?;
+    let update = result.update().expect("immediate settlement");
+    let _outcome = pending.finalize(update)?;
     Ok(())
 }
 ```
@@ -86,8 +82,8 @@ Install from the checkout with `cargo install --path cli --locked`. With an Anch
 ```sh
 guac anchor add my-anchor https://anchor.example/config
 guac moderator add my-site https://moderator.example/config
-guac endorsement request --anchor my-anchor --count 3
-# Use one of the endorsement IDs printed above.
+guac endorsement request --anchor my-anchor
+# Use the endorsement ID printed above (reusable up to each Moderator's presentation-limit).
 guac credential issue --moderator my-site --endorsement <endorsement-id> --as my-site-credential
 guac curl --credential my-site-credential -- -X POST https://api.example/counter
 ```
@@ -100,24 +96,28 @@ The library leaves storage to you. We provide `MemoryStore` for testing and exam
 
 ### Running an Anchor or Moderator
 
-Implement [`GrantStore`](src/storage.rs) for an Anchor and [`Store`](src/storage.rs) for a Moderator. Storage must be durable and shared by all servers using the same keys and context. Both require atomic insert-if-absent. `GrantStore` also requires an atomic take: replace the pending session with a consumed marker until expiry, even if the grant response fails. Reusing that session can leak the Anchor key.
+Anchors are stateless: `Anchor::issue` processes 1-RTT endorsement requests with no server-side grant store (the host authenticates clients and enforces issuance rate limits).
 
-`Anchor::to_secret_bytes` and `Moderator::to_secret_bytes` export 48-byte key seeds, which `from_secret` restores. Keys saved as 32-byte scalars by earlier revisions cannot be imported: generate new keys and publish their configuration.
+Moderators implement [`Store`](src/storage.rs), which must be durable and shared by all servers using the same keys and context. `Store` requires atomic insert-if-absent for 24-byte endorsement and credential nullifiers, plus conditional `settle_presentation` for delayed `/finalize` settlement. Public verification (`Verifier` / `VerifiedPresentation`) can run without the UOV secret key, handing off to `Moderator::refund` or `Moderator::finalize_held` to sign refunds.
+
+`Anchor::to_secret_bytes` and `Moderator::to_secret_bytes` export 32-byte key seeds, which `from_secret` restores.
 
 ### Persisting a client
 
-Credentials and endorsements are single-use. Before sending a request, save its pending state in the same transaction that removes what it replaces. Secret exports are zeroizing buffers; encrypt them at rest where appropriate.
+Credentials are single-use: before sending a presentation, save `PendingPresentation` in the same transaction that removes the `Credential`. Endorsements are multi-use across and within Moderators (up to `presentation_limit` per Moderator origin): `Endorsement::present` advances the local show counter, so persist the updated `Endorsement` bytes atomically with `PendingIssuance` before sending. Secret exports are zeroizing buffers; encrypt them at rest where appropriate.
 
 ```rust,ignore
-let pending = client.present(credential, &challenge)?; // credential is now spent
+let pending = credential.present(&challenge)?; // credential is now spent
 
 // One transaction: delete the old credential row, insert the pending row.
 db.replace("credential", "pending", &pending.to_storage_bytes())?;
 
 let response = send(pending.presentation()); // only after the write
-let credential = pending.finish(response.update())?;
+let outcome = pending.finalize(response.update())?;
 
-db.replace("pending", "credential", &credential.to_storage_bytes())?;
+if let CredentialOutcome::Replaced(credential) = outcome {
+    db.replace("pending", "credential", &credential.to_storage_bytes())?;
+}
 ```
 
 ## Security

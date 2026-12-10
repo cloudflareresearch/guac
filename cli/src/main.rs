@@ -12,7 +12,6 @@ mod store;
 use std::{
     ffi::OsString,
     io::{BufRead, IsTerminal, Write},
-    num::NonZeroU16,
     process::ExitCode,
 };
 
@@ -125,15 +124,12 @@ enum EndorsementCommand {
         /// Print the approval URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
-        /// Endorsements to ask for; the Anchor may grant fewer.
-        #[arg(long, default_value_t = NonZeroU16::MIN)]
-        count: NonZeroU16,
     },
     List,
     Show {
         id: String,
     },
-    /// Delete an unused endorsement.
+    /// Delete a saved endorsement.
     Remove {
         id: String,
         #[arg(short, long)]
@@ -319,7 +315,7 @@ fn pending_json(row: &store::PendingRow) -> Value {
     let mut value =
         json!({ "id": row.id, "kind": row.record.kind(), "created_at": row.created_at });
     match &row.record {
-        Pending::Grant { anchor, .. } => value["anchor"] = json!(anchor),
+        Pending::Endorsement { anchor, .. } => value["anchor"] = json!(anchor),
         Pending::Issuance {
             credential,
             moderator,
@@ -435,26 +431,19 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
         Command::Anchor(command) => remote(&store, Kind::Anchor, command, out)?,
         Command::Moderator(command) => remote(&store, Kind::Moderator, command, out)?,
         Command::Endorsement(command) => match command {
-            EndorsementCommand::Request {
-                anchor,
-                no_browser,
-                count,
-            } => {
+            EndorsementCommand::Request { anchor, no_browser } => {
                 let saved: AnchorDirectory = store.remote(Kind::Anchor, &anchor)?;
                 let directory = remote::fetch_anchor(&saved.url, saved.access)?;
                 store.put_remote(Kind::Anchor, &anchor, &directory, true)?;
                 let options = grant::Options {
                     open_browser: !no_browser,
                     interactive: !cli.no_input,
-                    count,
                 };
-                let ids = grant::request(&mut store, &anchor, directory, &options, out)?;
-                out.data(json!({ "ids": ids, "anchor": anchor }), || ids.join("\n"));
-                if let Some(id) = ids.first() {
-                    out.progress(&format!(
-                        "hint: run `guac credential issue --moderator <name> --endorsement {id}`"
-                    ));
-                }
+                let id = grant::request(&mut store, &anchor, directory, &options, out)?;
+                out.data(json!({ "id": id, "anchor": anchor }), || id.clone());
+                out.progress(&format!(
+                    "hint: run `guac credential issue --moderator <name> --endorsement {id}`"
+                ));
             }
             EndorsementCommand::List => {
                 let rows = store.endorsements()?;
@@ -472,11 +461,7 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             }
             EndorsementCommand::Remove { id, force } => {
                 let e = store.endorsement(&id)?;
-                confirm(
-                    &format!("Delete unused endorsement `{id}`?"),
-                    force,
-                    cli.no_input,
-                )?;
+                confirm(&format!("Delete endorsement `{id}`?"), force, cli.no_input)?;
                 store.transition(Some(Take::Endorsement(&e)), None)?;
                 out.progress(&format!("Deleted `{id}`."));
             }
@@ -587,9 +572,9 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             PendingCommand::Retry { id } => {
                 let row = store.pending(&id)?;
                 match row.record {
-                    Pending::Grant { .. } => {
-                        let ids = grant::finish(&mut store, &id)?;
-                        out.data(json!({ "ids": ids }), || ids.join("\n"));
+                    Pending::Endorsement { .. } => {
+                        let id = grant::finish(&mut store, &id)?;
+                        out.data(json!({ "id": id }), || id.clone());
                     }
                     Pending::Issuance { .. } => {
                         let c = issue::finish(&mut store, &id)?;
@@ -607,7 +592,7 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             PendingCommand::Forget { id, force } => {
                 let row = store.pending(&id)?;
                 let loss = match &row.record {
-                    Pending::Grant { .. } => "the grant in progress".to_owned(),
+                    Pending::Endorsement { .. } => "the endorsement request in progress".to_owned(),
                     Pending::Issuance { credential, .. } => {
                         format!("the redeemed endorsement for `{credential}`")
                     }

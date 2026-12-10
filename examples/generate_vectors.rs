@@ -4,17 +4,16 @@
 mod support;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use guac::UpdatePolicy::{Consume, ReturnCredits};
+    use guac::UpdatePolicy::{Consume, Refund};
     let corpus = support::Corpus {
-        version: 2,
-        draft: "draft-jms-mole-protocols and draft-jms-mole-http-transport, PR #138 (d68ef1bf)"
-            .into(),
+        version: 3,
+        draft: "VOLE-IHAT (0x7014) and VOLE-ACT (0x7015) MOLE v2".into(),
         mole_revision: support::MOLE_REV.into(),
         generation: "captured OS-random transcripts; not deterministic regeneration".into(),
         cases: vec![
-            support::capture("anchor-0", Some(0), ReturnCredits(1))?,
-            support::capture("anchor-1", Some(1), ReturnCredits(1))?,
-            support::capture("unendorsed", None, ReturnCredits(1))?,
+            support::capture("anchor-0", Some(0), Refund(1))?,
+            support::capture("anchor-1", Some(1), Refund(1))?,
+            support::capture("unendorsed", None, Refund(1))?,
             support::capture("consumed", None, Consume)?,
         ],
     };

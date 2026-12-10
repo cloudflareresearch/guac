@@ -3,14 +3,12 @@
 use std::num::NonZeroU16;
 
 use guac::{
-    Anchor, AnchorSet, Client, CredentialOutcome, EndorsementPolicy, GrantStep, IssuanceInput,
-    Moderator, UpdatePolicy,
-    http::{Authorization, Challenge},
-    storage::MemoryStore,
+    Anchor, AnchorSet, CredentialOutcome, EndorsementPolicy, Moderator, UpdatePolicy,
+    http::SpendChallenge, storage::MemoryStore, url::Url, vole_mole,
 };
 use serde::{Deserialize, Serialize};
 
-pub const MOLE_REV: &str = "8cf522ca697e804374d0397e782de33d7bd0f862";
+pub const MOLE_REV: &str = "f104b45a81848c8e2025e14c83bdfbfdee3c68b1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,25 +32,26 @@ pub struct AnchorVector {
 pub struct Transcript {
     pub name: String,
     pub anchors: Vec<AnchorVector>,
-    pub grant_exchanges: Vec<(String, String)>,
-    /// Pending grant storage after the first exchange; answers the second.
-    pub grant_state: Option<String>,
-    pub endorsement_storage: Option<String>,
+    pub presentation_limit: u16,
+    pub endorsement_request: Option<String>,
+    pub endorsement_response: Option<String>,
+    pub pending_endorsement: Option<String>,
+    pub endorsement_storage_initial: Option<String>,
+    pub endorsement_storage_after_present: Option<String>,
     pub moderator_secret: String,
     pub moderator_public: String,
     pub endpoint: String,
-    pub balance_bits: u8,
     pub credential_context: String,
     pub retention_seconds: String,
-    /// `WWW-Authenticate` value.
-    pub redemption_challenge: String,
-    /// `Authorization` value.
+    /// Hex of `CredentialRequest::to_bytes()`.
     pub issuance_request: String,
     pub issuance_state_raw: String,
     pub issuance_state: String,
     pub issuance_response: String,
     pub credential_storage: String,
     pub credential_raw: String,
+    /// `Mole-Spend-Challenge` header value.
+    pub spend_challenge_header: String,
     pub presentation_challenge: String,
     pub pending_presentation: String,
     pub presentation_state_raw: String,
@@ -66,7 +65,6 @@ pub fn capture(
     anchor_index: Option<usize>,
     policy: UpdatePolicy,
 ) -> Result<Transcript, Box<dyn std::error::Error>> {
-    let client = Client;
     let anchors = [
         Anchor::generate(b"epoch-1".to_vec())?,
         Anchor::generate(b"epoch-1".to_vec())?,
@@ -75,78 +73,79 @@ pub fn capture(
         .iter()
         .map(|anchor| anchor.configuration().clone())
         .collect();
+    let presentation_limit = NonZeroU16::new(2).expect("non-zero");
     let endorsements = match anchor_index {
-        Some(_) => EndorsementPolicy::Required(AnchorSet::new(&configurations)?),
+        Some(_) => {
+            EndorsementPolicy::Required(AnchorSet::new(&configurations, presentation_limit)?)
+        }
         None => EndorsementPolicy::NotRequired,
     };
     let store = MemoryStore::default();
     let moderator = Moderator::generate(
         "https://moderator.example/",
-        4,
         b"credits-1".to_vec(),
         endorsements,
         60,
     )?;
-    let mut exchanges = Vec::new();
-    let mut grant_state = None;
-    let endorsement = if let Some(index) = anchor_index {
+
+    let mut endorsement_request = None;
+    let mut endorsement_response = None;
+    let mut pending_endorsement = None;
+    let mut endorsement_storage_initial = None;
+    let mut endorsement_storage_after_present = None;
+
+    let (request, pending_issuance) = if let Some(index) = anchor_index {
         let anchor = anchors.get(index).ok_or("invalid Anchor index")?;
-        let (request, pending) = client.start_grant(anchor.configuration(), NonZeroU16::MIN);
-        let response = anchor.grant(&store, &request, 100, 130, NonZeroU16::MIN)?;
-        exchanges.push((
-            hex::encode(request.to_bytes()),
-            hex::encode(response.to_bytes()),
-        ));
-        let GrantStep::Continue { request, pending } = pending.advance(&response)? else {
-            return Err("grant ended after the commitment".into());
-        };
-        grant_state = Some(hex::encode(pending.to_storage_bytes()));
-        let response = anchor.grant(&store, &request, 100, 130, NonZeroU16::MIN)?;
-        exchanges.push((
-            hex::encode(request.to_bytes()),
-            hex::encode(response.to_bytes()),
-        ));
-        let GrantStep::Complete(mut endorsements) = pending.advance(&response)? else {
-            return Err("grant needs another exchange".into());
-        };
-        Some(endorsements.pop().ok_or("grant produced no endorsement")?)
+        let (req, pending) = anchor.configuration().request_endorsement()?;
+        endorsement_request = Some(hex::encode(req.to_bytes()));
+        pending_endorsement = Some(hex::encode(pending.to_storage_bytes()));
+        let resp = anchor.issue(&req)?;
+        endorsement_response = Some(hex::encode(resp.to_bytes()));
+        let mut endorsement = pending.finalize(&resp)?;
+        endorsement_storage_initial = Some(hex::encode(endorsement.to_storage_bytes()));
+        let pair = endorsement.present(moderator.configuration())?;
+        endorsement_storage_after_present = Some(hex::encode(endorsement.to_storage_bytes()));
+        pair
     } else {
-        None
+        moderator.configuration().request_credential()?
     };
-    let endorsement_storage = endorsement
-        .as_ref()
-        .map(|endorsement| hex::encode(endorsement.to_storage_bytes()));
-    let input = match endorsement {
-        Some(endorsement) => IssuanceInput::Endorsement(endorsement),
-        None => IssuanceInput::WithoutEndorsement,
-    };
-    let challenge = moderator.redemption_challenge(100)?;
-    let (request, pending) =
-        client.request_credential(input, moderator.configuration(), &challenge)?;
-    let issuance_state = pending.to_storage_bytes();
-    let response = moderator.issue(&store, &request, 8, 100)?;
-    let credential = pending.finish(&response)?;
+
+    let issuance_state = pending_issuance.to_storage_bytes();
+    let issuance_outcome = moderator.issue(&store, &request, 8, 100)?;
+    let response = issuance_outcome.into_response();
+    let credential = pending_issuance.finalize(&response)?;
     let credential_storage = credential.to_storage_bytes();
-    let presentation_challenge = moderator.presentation_challenge(2, 1, b"operation-1", 100)?;
-    let pending = client.present(credential, &presentation_challenge)?;
+
+    let presentation_challenge = moderator.challenge(2, 1, b"operation-1", 100)?;
+    let spend_challenge = SpendChallenge::new(
+        moderator.configuration().endpoint().clone(),
+        Url::parse("https://moderator.example/respond")?,
+        presentation_challenge.spend(),
+        presentation_challenge.max_top_up(),
+        presentation_challenge.spend_context().to_vec(),
+    )?;
+    let pending = credential.present(&presentation_challenge)?;
     let pending_storage = pending.to_storage_bytes();
     let presentation = pending.presentation().to_bytes();
-    let update = moderator
-        .process(
-            &store,
-            pending.presentation(),
-            2,
-            1,
-            b"operation-1",
-            policy,
-            100,
-        )?
-        .update()
-        .clone();
-    let expected_balance = match pending.finish(&update)? {
+    let outcome = moderator.process(
+        &store,
+        pending.presentation(),
+        2,
+        1,
+        b"operation-1",
+        policy,
+        100,
+    )?;
+    let update = outcome.update().ok_or("immediate process settles")?.clone();
+    let expected_balance = match pending.finalize(&update)? {
         CredentialOutcome::Replaced(credential) => Some(credential.balance().to_string()),
         CredentialOutcome::Consumed => None,
     };
+
+    let issuance_payload = secret_payload(&issuance_state);
+    let credential_payload = secret_payload(&credential_storage);
+    let pending_payload = secret_payload(&pending_storage);
+
     Ok(Transcript {
         name: name.into(),
         anchors: if anchor_index.is_some() {
@@ -160,25 +159,33 @@ pub fn capture(
         } else {
             Vec::new()
         },
-        grant_exchanges: exchanges,
-        grant_state,
-        endorsement_storage,
+        presentation_limit: if anchor_index.is_some() {
+            presentation_limit.get()
+        } else {
+            0
+        },
+        endorsement_request,
+        endorsement_response,
+        pending_endorsement,
+        endorsement_storage_initial,
+        endorsement_storage_after_present,
         moderator_secret: hex::encode(moderator.to_secret_bytes()),
         moderator_public: hex::encode(moderator.configuration().public_key()),
         endpoint: moderator.configuration().endpoint().to_string(),
-        balance_bits: 4,
         credential_context: hex::encode(moderator.configuration().credential_context()),
         retention_seconds: "60".into(),
-        redemption_challenge: Challenge::Redeem(challenge).to_string(),
-        issuance_request: Authorization::Issue(request).to_string(),
-        issuance_state_raw: hex::encode(secret_payload(&issuance_state)),
-        issuance_state: hex::encode(issuance_state),
+        issuance_request: hex::encode(request.to_bytes()),
+        issuance_state_raw: hex::encode(&issuance_payload[..vole_mole::act::PENDING_TOKEN_BYTES]),
+        issuance_state: hex::encode(&issuance_state),
         issuance_response: hex::encode(response.to_bytes()),
-        credential_raw: hex::encode(secret_payload(&credential_storage)),
-        credential_storage: hex::encode(credential_storage),
+        credential_storage: hex::encode(&credential_storage),
+        credential_raw: hex::encode(credential_payload),
+        spend_challenge_header: spend_challenge.to_string(),
         presentation_challenge: hex::encode(presentation_challenge.to_bytes()),
-        presentation_state_raw: hex::encode(vector(secret_payload(&pending_storage)).0),
-        pending_presentation: hex::encode(pending_storage),
+        pending_presentation: hex::encode(&pending_storage),
+        presentation_state_raw: hex::encode(
+            &pending_payload[..vole_mole::act::PENDING_SPEND_BYTES],
+        ),
         presentation: hex::encode(presentation),
         update: hex::encode(update.to_bytes()),
         expected_balance,
@@ -188,7 +195,7 @@ pub fn capture(
 // Extract backend-independent ACT state bytes from guac's trusted test exports.
 // No production API exposes these upstream types or depends on this extractor.
 fn secret_payload(bytes: &[u8]) -> &[u8] {
-    assert_eq!(&bytes[..5], b"GUAC\x02");
+    assert_eq!(&bytes[..5], b"GUAC\x03");
     let (payload, rest) = vector(&bytes[40..]);
     assert!(rest.is_empty());
     payload

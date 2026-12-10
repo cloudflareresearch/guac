@@ -14,8 +14,7 @@ updates:
         # Bumping the protocol crypto revisions is its own change: it needs
         # regenerated vectors, so keep those PRs separate.
         exclude-patterns:
-          - ec-act
-          - ec-ihat
+          - vole-mole
 
   # TypeScript tooling for tests/browser.ts and scripts/; dev-only.
   - package-ecosystem: npm

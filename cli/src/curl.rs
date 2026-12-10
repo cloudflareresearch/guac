@@ -1,11 +1,13 @@
 //! `guac curl`: one HTTP transfer through the system curl, paying with a
-//! credential when the server answers with a MOLE challenge.
+//! credential when the server answers with a `Mole-Spend-Challenge` header.
 //!
 //! Guac owns the exchange: it fetches the challenge with the request itself,
-//! presents the credential, saves the exact request beside the pending
-//! presentation, sends it, and stores the credential update from the response
-//! headers before releasing the body. Only a documented subset of curl options
-//! is accepted, so Guac controls authorization, redirects, retries and output.
+//! presents the credential to the Moderator's `/present` endpoint, saves the
+//! exact request beside the pending presentation before sending, forwards the
+//! resulting `Mole-Spend-Proof` to the Origin, and settles any delayed
+//! `/finalize` update before releasing the body. Only a documented subset of
+//! curl options is accepted, so Guac controls headers, redirects, retries and
+//! output.
 
 use std::{
     ffi::OsString,
@@ -17,11 +19,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use guac::{
-    Client, CredentialOutcome, PendingPresentation,
-    http::{Authorization, Challenge, CredentialField},
+    CredentialOutcome, PendingPresentation,
+    http::{SpendChallenge, SpendProof},
     protocol::CredentialUpdate,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::{
@@ -30,6 +33,9 @@ use crate::{
     remote::b64,
     store::{self, Credential, Pending, PendingRow, Put, Store, Take},
 };
+
+/// `Content-Type` for lookup-only presentation recovery requests.
+const RECOVERY_REQUEST: &str = "application/mole-recovery-request";
 
 /// Request bodies and header files are snapshotted; this bounds each.
 const MAX_SNAPSHOT: u64 = 16 * 1024 * 1024;
@@ -116,12 +122,18 @@ fn read_source(source: &str, stdin_used: &mut bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn no_authorization(lines: &str) -> Result<()> {
+fn no_reserved_headers(lines: &str) -> Result<()> {
     for line in lines.lines() {
-        if let Some((name, _)) = line.split_once([':', ';'])
-            && name.trim().eq_ignore_ascii_case("authorization")
-        {
-            bail!("guac curl sets Authorization itself; remove your Authorization header");
+        if let Some((name, _)) = line.split_once([':', ';']) {
+            let trimmed = name.trim();
+            if trimmed.eq_ignore_ascii_case("authorization") {
+                bail!("guac curl reserves Authorization; remove your Authorization header");
+            }
+            if trimmed.eq_ignore_ascii_case("mole-spend-proof") {
+                bail!(
+                    "guac curl sets Mole-Spend-Proof itself; remove your Mole-Spend-Proof header"
+                );
+            }
         }
     }
     Ok(())
@@ -223,7 +235,7 @@ impl SavedRequest {
                 Spec::File | Spec::Header if value.starts_with('@') => {
                     let bytes = read_source(&value[1..], &mut stdin_used)?;
                     if spec == Spec::Header {
-                        no_authorization(&String::from_utf8_lossy(&bytes))?;
+                        no_reserved_headers(&String::from_utf8_lossy(&bytes))?;
                     }
                     args.push(Arg::Text(name));
                     args.push(Arg::Snapshot(snapshots.len()));
@@ -231,7 +243,7 @@ impl SavedRequest {
                 }
                 _ => {
                     if spec == Spec::Header {
-                        no_authorization(&value)?;
+                        no_reserved_headers(&value)?;
                     }
                     args.push(Arg::Text(name));
                     args.push(Arg::Text(value));
@@ -249,12 +261,12 @@ impl SavedRequest {
         })
     }
 
-    /// curl arguments; `authorization` travels in a private header file.
+    /// curl arguments; `spend_proof` travels in a private header file.
     fn argv(
         &self,
         scratch: &Scratch,
         tag: &str,
-        authorization: Option<&str>,
+        spend_proof: Option<&str>,
     ) -> Result<Vec<OsString>> {
         let mut argv: Vec<OsString> = vec![
             "--no-progress-meter".into(),
@@ -277,12 +289,12 @@ impl SavedRequest {
                 }
             });
         }
-        if let Some(authorization) = authorization {
+        if let Some(spend_proof) = spend_proof {
             argv.push("-H".into());
             let mut at = OsString::from("@");
             at.push(scratch.write(
-                &format!("{tag}.authorization"),
-                format!("Authorization: {authorization}\n").as_bytes(),
+                &format!("{tag}.spend_proof"),
+                format!("Mole-Spend-Proof: {spend_proof}\n").as_bytes(),
             )?);
             argv.push(at);
         }
@@ -330,29 +342,19 @@ pub fn run(
         "challenge",
         &request.argv(&scratch, "challenge", None)?,
     )?;
-    let challenges = match first.head.as_ref().filter(|h| h.status == 401) {
-        Some(head) => head.challenges(),
-        None => Vec::new(),
+    let spend_challenge = match first.head.as_ref().filter(|h| h.status == 401) {
+        Some(head) => head.spend_challenge(Some(request.url()))?,
+        None => None,
     };
-    let config = credential.directory.config()?;
-    let Some(challenge) = Challenge::presentation(&challenges, &config) else {
-        if challenges
-            .iter()
-            .any(|c| matches!(c, Challenge::Present(_)))
-        {
-            bail!(
-                "this server does not accept credential `{}` (different Moderator context); nothing was spent",
-                credential.name
-            );
-        }
-        // Not a usable MOLE challenge: this was the response. Never send it twice.
+    let Some(sc) = spend_challenge else {
+        // Not a MOLE spend challenge: this was the response. Never send it twice.
         replay_stderr(&first);
         if first.head.is_some() {
             request.deliver(&first)?;
         }
         return Ok(exit(first.exit));
     };
-    let cost = challenge.cost();
+    let cost = sc.spend();
     if let Some(max) = max_cost
         && cost > max
     {
@@ -365,8 +367,23 @@ pub fn run(
             credential.balance
         );
     }
+    if credential.balance.checked_add(sc.max_top_up()).is_none() {
+        bail!(
+            "credential `{}` lacks balance headroom for max-top-up {}; nothing was spent",
+            credential.name,
+            sc.max_top_up()
+        );
+    }
+    let config = credential.directory.config()?;
+    let cred_challenge = sc.to_credential_challenge(&config).map_err(|e| match e {
+        guac::Error::Mismatch => anyhow::anyhow!(
+            "this server does not accept credential `{}` (different Moderator origin); nothing was spent",
+            credential.name
+        ),
+        error => anyhow::anyhow!("cannot build challenge: {error}; nothing was spent"),
+    })?;
     let token = guac::Credential::from_storage_bytes(&credential.secret, &config)?;
-    let pending = Client.present(token, challenge).map_err(|e| match e.error {
+    let pending = token.present(&cred_challenge).map_err(|e| match e.error {
         guac::Error::Mismatch => anyhow::anyhow!(
             "this server does not accept credential `{}` (different Moderator context); nothing was spent",
             credential.name
@@ -380,8 +397,10 @@ pub fn run(
             moderator: credential.moderator.clone(),
             directory: credential.directory.clone(),
             cost,
-            authorization: Authorization::Present(pending.presentation().clone()).to_string(),
-            request,
+            spend_challenge_header: sc.to_string(),
+            presentation: pending.presentation().to_bytes(),
+            spend_proof: None,
+            request: Box::new(request),
         },
         secret: pending.to_storage_bytes(),
         created_at: store::now(),
@@ -399,6 +418,98 @@ pub fn run(
     send(store, &row.id, out)
 }
 
+enum SettlementStep {
+    /// Moderator settled immediately and returned the spend proof; credential
+    /// update is already saved in local storage.
+    Immediate { proof: Vec<u8> },
+    /// Moderator recovered an already-accepted presentation (HTTP 409).
+    Recovered,
+    /// Moderator held the presentation for delayed `/finalize` after the Origin runs.
+    Delayed { proof: Vec<u8> },
+}
+
+fn present_to_moderator(
+    store: &mut Store,
+    row: &PendingRow,
+    out: &Output,
+) -> Result<SettlementStep> {
+    let Pending::Presentation {
+        directory,
+        spend_challenge_header,
+        presentation,
+        spend_proof,
+        request,
+        ..
+    } = &row.record
+    else {
+        bail!("`{}` is not a presentation", row.id);
+    };
+    if let Some(proof) = spend_proof {
+        return Ok(SettlementStep::Delayed {
+            proof: proof.clone(),
+        });
+    }
+    let sc = SpendChallenge::parse(spend_challenge_header, Some(request.url()))?;
+    let payload = serde_json::to_vec(&json!({
+        "origin": request.url().origin().ascii_serialization(),
+        "spend": sc.spend(),
+        "max_top_up": sc.max_top_up(),
+        "spend_context": http::encode(sc.spend_context()),
+        "presentation": http::encode(presentation),
+    }))?;
+    let response = http::request(
+        "POST",
+        &directory.present_uri,
+        directory.access,
+        &[
+            "Content-Type: application/json".into(),
+            "Accept: application/json".into(),
+        ],
+        Some(&payload),
+    )?;
+    if !matches!(response.head.status, 200 | 409) {
+        bail!(
+            "Moderator refused presentation (HTTP {}): {}",
+            response.head.status,
+            String::from_utf8_lossy(&response.body).trim()
+        );
+    }
+    let value: Value =
+        serde_json::from_slice(&response.body).context("Moderator /present did not return JSON")?;
+    let update = value
+        .get("update")
+        .and_then(Value::as_str)
+        .map(|s| {
+            let bytes = http::decode(s).context("malformed `update` in Moderator response")?;
+            Ok::<_, anyhow::Error>(CredentialUpdate::from_bytes(&bytes)?)
+        })
+        .transpose()?;
+    if response.head.status == 409 {
+        let update = update.context("Moderator returned HTTP 409 without a credential update")?;
+        store_update(store, row, &update, out)?;
+        return Ok(SettlementStep::Recovered);
+    }
+    let proof = value
+        .get("spend_proof")
+        .and_then(Value::as_str)
+        .and_then(http::decode)
+        .filter(|b| !b.is_empty())
+        .context("Moderator /present omitted a valid `spend_proof`")?;
+    if let Some(update) = update {
+        // Save the updated credential immediately so credits are never stranded
+        // if the subsequent Origin request drops.
+        store_update(store, row, &update, out)?;
+        Ok(SettlementStep::Immediate { proof })
+    } else {
+        let mut updated = row.record.clone();
+        if let Pending::Presentation { spend_proof, .. } = &mut updated {
+            *spend_proof = Some(proof.clone());
+        }
+        store.update_pending_record(&row.id, &updated)?;
+        Ok(SettlementStep::Delayed { proof })
+    }
+}
+
 /// Sends a saved presentation request and settles the credential update.
 pub fn send(store: &mut Store, id: &str, out: &Output) -> Result<ExitCode> {
     let row = store.pending(id)?;
@@ -406,78 +517,135 @@ pub fn send(store: &mut Store, id: &str, out: &Output) -> Result<ExitCode> {
         bail!("`{id}` is not a presentation");
     };
     let scratch = Scratch::new()?;
-    // Until the update is stored, every failure leaves the exchange pending.
-    let (run, status) = settle(store, &row, &scratch, out).map_err(|e| held(&row.id, e))?;
-    if status == 409 {
-        out.notice("Recovered the credential update of an already-accepted request. The operation was not repeated; its original response is unavailable.");
+    let step = present_to_moderator(store, &row, out).map_err(|e| held(&row.id, e))?;
+    match step {
+        SettlementStep::Recovered => {
+            out.notice("Recovered the credential update of an already-accepted request. The operation was not repeated; its original response is unavailable.");
+            Ok(ExitCode::SUCCESS)
+        }
+        SettlementStep::Immediate { proof } => {
+            let header = SpendProof::new(proof, None)?.to_string();
+            let run = http::curl(
+                &scratch,
+                "request",
+                &request.argv(&scratch, "request", Some(&header))?,
+            )?;
+            replay_stderr(&run);
+            if run.head.is_some() {
+                request.deliver(&run).context(
+                    "the credential update was saved, but the response could not be delivered",
+                )?;
+            }
+            Ok(exit(run.exit))
+        }
+        SettlementStep::Delayed { proof } => {
+            // Until `/finalize` settles the update, every failure leaves the exchange pending.
+            let run =
+                settle_delayed(store, &row, &scratch, &proof, out).map_err(|e| held(&row.id, e))?;
+            request.deliver(&run).context(
+                "the credential update was saved, but the response could not be delivered",
+            )?;
+            Ok(exit(run.exit))
+        }
     }
-    request
-        .deliver(&run)
-        .context("the credential update was saved, but the response could not be delivered")?;
-    Ok(exit(run.exit))
 }
 
-fn settle(
+fn settle_delayed(
     store: &mut Store,
     row: &PendingRow,
     scratch: &Scratch,
+    proof: &[u8],
     out: &Output,
-) -> Result<(Run, u16)> {
+) -> Result<Run> {
     let Pending::Presentation {
-        authorization,
-        request,
-        ..
+        directory, request, ..
     } = &row.record
     else {
         bail!("`{}` is not a presentation", row.id);
     };
+    let finalize_uri = directory
+        .finalize_uri
+        .as_ref()
+        .context("Moderator did not publish a finalize URI for delayed settlement")?;
+    let header = SpendProof::new(proof.to_vec(), None)?.to_string();
     let run = http::curl(
         scratch,
         "request",
-        &request.argv(scratch, "request", Some(authorization))?,
+        &request.argv(scratch, "request", Some(&header))?,
     )?;
     replay_stderr(&run);
     let Some(head) = &run.head else {
         bail!("no response from the server");
     };
-    let status = head.status;
-    // Without an update the exchange stays pending: leave the requested output untouched.
-    let update = match head.mole_credential()? {
-        Some(CredentialField::Update(update)) => update,
-        None => bail!("server answered HTTP {status} without a credential update"),
-        Some(_) => bail!("server answered HTTP {status} with an issuance response"),
-    };
+    let close_context = head
+        .spend_proof()?
+        .and_then(|sp| sp.close_context().map(|b| b.to_vec()));
+    let mut body = json!({ "spend_proof": http::encode(proof) });
+    if let Some(ctx) = close_context {
+        body["close_context"] = json!(http::encode(&ctx));
+    }
+    let response = http::request(
+        "POST",
+        finalize_uri,
+        directory.access,
+        &["Content-Type: application/json".into()],
+        Some(&serde_json::to_vec(&body)?),
+    )?;
+    if response.head.status != 200 {
+        bail!(
+            "Moderator /finalize failed (HTTP {}): {}",
+            response.head.status,
+            String::from_utf8_lossy(&response.body).trim()
+        );
+    }
+    guac::http::check_content_type(
+        response.head.first("content-type").unwrap_or(""),
+        guac::http::CREDENTIAL_UPDATE,
+    )
+    .context("Moderator /finalize answered with the wrong media type")?;
+    let update = CredentialUpdate::from_bytes(&response.body)?;
     store_update(store, row, &update, out)?;
-    Ok((run, status))
+    Ok(run)
 }
 
-/// Recovers the recorded update without repeating the request: an empty POST
-/// to the Redeem & Issue endpoint with the presentation's recovery handle.
+/// Recovers the recorded update without repeating the protected Origin request.
 pub fn recover(store: &mut Store, id: &str, out: &Output) -> Result<()> {
     let row = store.pending(id)?;
     let Pending::Presentation { directory, .. } = &row.record else {
         bail!("`{id}` is not a presentation; only presentations can be recovered");
     };
     let pending = PendingPresentation::from_storage_bytes(&row.secret, &directory.config()?)?;
-    let authorization = Authorization::Recover(pending.recovery_handle());
+    let recovery_uri = directory
+        .finalize_uri
+        .as_ref()
+        .unwrap_or(&directory.present_uri);
     let response = http::request(
         "POST",
-        &directory.issuance_uri,
+        recovery_uri,
         directory.access,
-        &[format!("Authorization: {authorization}")],
-        Some(&[]),
+        &[format!("Content-Type: {RECOVERY_REQUEST}")],
+        Some(&pending.recovery_handle().to_bytes()),
     )
     .map_err(|e| held(id, e))?;
-    match (response.head.status, response.head.mole_credential()) {
-        (200, Ok(Some(CredentialField::Update(update)))) => store_update(store, &row, &update, out),
-        (404, Ok(None)) => Err(held(
+    match response.head.status {
+        200 => {
+            guac::http::check_content_type(
+                response.head.first("content-type").unwrap_or(""),
+                guac::http::CREDENTIAL_UPDATE,
+            )
+            .context("Moderator recovery answered with the wrong media type")
+            .map_err(|e| held(id, e))?;
+            let update =
+                CredentialUpdate::from_bytes(&response.body).map_err(|e| held(id, e.into()))?;
+            store_update(store, &row, &update, out).map_err(|e| held(id, e))
+        }
+        404 => Err(held(
             id,
             anyhow::anyhow!(
-                "the Moderator has no recoverable result: the request was not accepted, or recovery expired"
+                "the Moderator has no recoverable result: the request was not accepted, is still held, or recovery expired"
             ),
         )),
-        (status, Err(e)) => Err(held(id, e.context(format!("HTTP {status}")))),
-        (status, Ok(_)) => Err(held(
+        status => Err(held(
             id,
             anyhow::anyhow!("unexpected recovery response (HTTP {status})"),
         )),
@@ -501,7 +669,7 @@ fn store_update(
         bail!("`{}` is not a presentation", row.id);
     };
     let pending = PendingPresentation::from_storage_bytes(&row.secret, &directory.config()?)?;
-    match pending.finish(update) {
+    match pending.finalize(update) {
         Ok(CredentialOutcome::Replaced(token)) => {
             let next = Credential {
                 name: credential.clone(),
@@ -563,6 +731,7 @@ mod tests {
             &["-v", "https://a.example/"],
             &["https://a.example/", "https://b.example/"],
             &["-H", "authorization: Basic x", "https://a.example/"],
+            &["-H", "Mole-Spend-Proof: proof=\"AA\"", "https://a.example/"],
             &["http://a.example/"],
             &["--request=POST", "https://a.example/"],
             &["-o", "a", "-o", "b", "https://a.example/"],

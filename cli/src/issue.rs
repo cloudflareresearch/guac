@@ -1,13 +1,11 @@
-//! Redeem & Issue: an endorsement (when required) becomes a named credential.
+//! Redeem & Issue: a 1-RTT body-carried VOLE-ACT credential issuance request.
 //!
-//! Follows the HTTP draft's 401 challenge flow: an empty POST yields the
-//! `redeem-E` challenge, answered with `redeem-E` and `credential-request-0001`.
+//! Endorsements are multi-use: presenting one advances its per-Moderator show
+//! counter in place (atomically with saving the pending issuance) without
+//! deleting the endorsement row.
 
 use anyhow::{Context, Result, bail};
-use guac::{
-    Client, Endorsement as Token, IssuanceInput, PendingIssuance,
-    http::{Authorization, Challenge, CredentialField},
-};
+use guac::{Endorsement as Token, PendingIssuance, protocol::CredentialResponse};
 
 use crate::{
     Output, held, hex_id, http,
@@ -23,20 +21,24 @@ pub fn issue(
     name: &str,
     out: &Output,
 ) -> Result<Credential> {
-    let (accepted, input) = match endorsement {
+    let (request, pending, updated_secret) = match endorsement {
         None => {
             if !directory.endorsements.contains(&Accepted::NoEndorsement) {
                 bail!(
                     "Moderator `{moderator}` requires an Anchor endorsement\nhint: run `guac endorsement request --anchor <name>`, then pass --endorsement"
                 );
             }
-            (Accepted::NoEndorsement, IssuanceInput::WithoutEndorsement)
+            let config = directory.config_for(&Accepted::NoEndorsement)?;
+            let (request, pending) = config
+                .request_credential()
+                .context("cannot build credential request")?;
+            (request, pending, None)
         }
         Some(e) => {
             let accepted = directory
                 .endorsements
                 .iter()
-                .find(|entry| matches!(entry, Accepted::EcIhat(set) if set.contains(&e.directory.anchor)))
+                .find(|entry| matches!(entry, Accepted::VoleIhat { anchors, .. } if anchors.contains(&e.directory.anchor)))
                 .with_context(|| {
                     format!(
                         "endorsement `{}` is from an Anchor key or epoch Moderator `{moderator}` does not accept",
@@ -44,42 +46,45 @@ pub fn issue(
                     )
                 })?
                 .clone();
-            let token = Token::from_storage_bytes(&e.secret, &e.directory.anchor.config()?)?;
-            (accepted, IssuanceInput::Endorsement(token))
+            let config = directory.config_for(&accepted)?;
+            let mut token = Token::from_storage_bytes(&e.secret, &e.directory.anchor.config()?)?;
+            if token.remaining_presentations(&config) == 0 {
+                bail!(
+                    "endorsement `{}` has no remaining presentations for Moderator `{moderator}`\nhint: run `guac endorsement request --anchor {}` for a fresh endorsement",
+                    e.id,
+                    e.anchor
+                );
+            }
+            let (request, pending) = token
+                .present(&config)
+                .context("cannot present endorsement")?;
+            (request, pending, Some(token.to_storage_bytes()))
         }
     };
-    let config = directory.config_for(&accepted)?;
-    let response = http::request("POST", &directory.issuance_uri, directory.access, &[], None)?;
-    let challenges = response.head.challenges();
-    let challenge = Challenge::redemption(&challenges, &config).with_context(|| {
-        format!(
-            "Moderator sent no usable redemption challenge (HTTP {})",
-            response.head.status
-        )
-    })?;
-    let (request, pending) = Client
-        .request_credential(input, &config, challenge)
-        .map_err(|e| anyhow::anyhow!("cannot redeem: {}", e.error))?;
     let row = PendingRow {
         id: hex_id("op")?,
         record: Pending::Issuance {
             credential: name.to_owned(),
             moderator: moderator.to_owned(),
             directory,
-            authorization: Authorization::Issue(request).to_string(),
+            request: request.to_bytes(),
         },
         secret: pending.to_storage_bytes(),
         created_at: store::now(),
     };
-    // The endorsement is consumed here, atomically with saving the request.
+    // Advance the endorsement show counter atomically with saving the request.
+    let take = match (endorsement, &updated_secret) {
+        (Some(e), Some(secret)) => Some(Take::AdvanceEndorsement(e, secret.as_slice())),
+        _ => None,
+    };
     store
-        .transition(endorsement.map(Take::Endorsement), Some(Put::Pending(&row)))
+        .transition(take, Some(Put::Pending(&row)))
         .context("cannot save the pending issuance; nothing was sent")?;
     out.progress("Redeeming with the Moderator…");
     finish(store, &row.id)
 }
 
-/// Sends the saved issuance request; stores the credential on success.
+/// Sends the saved 1-RTT issuance request; stores the credential on success.
 pub fn finish(store: &mut Store, id: &str) -> Result<Credential> {
     exchange(store, id).map_err(|e| held(id, e))
 }
@@ -90,7 +95,7 @@ fn exchange(store: &mut Store, id: &str) -> Result<Credential> {
         credential,
         moderator,
         directory,
-        authorization,
+        request,
     } = &row.record
     else {
         bail!("`{id}` is not an issuance");
@@ -99,19 +104,24 @@ fn exchange(store: &mut Store, id: &str) -> Result<Credential> {
         "POST",
         &directory.issuance_uri,
         directory.access,
-        &[format!("Authorization: {authorization}")],
-        None,
+        &[format!("Content-Type: {}", guac::http::CREDENTIAL_REQUEST)],
+        Some(request),
     )?;
-    let field = response.head.mole_credential()?;
-    let Some(CredentialField::Response(issued)) = field.filter(|_| response.head.status == 200)
-    else {
+    if response.head.status != 200 {
         bail!(
-            "Moderator did not issue (HTTP {}); a redemption it already consumed cannot be retried",
-            response.head.status
+            "Moderator did not issue (HTTP {}): {}",
+            response.head.status,
+            String::from_utf8_lossy(&response.body).trim()
         );
-    };
+    }
+    guac::http::check_content_type(
+        response.head.first("content-type").unwrap_or(""),
+        guac::http::CREDENTIAL_RESPONSE,
+    )
+    .context("Moderator answered with the wrong media type")?;
+    let issued = CredentialResponse::from_bytes(&response.body)?;
     let token = PendingIssuance::from_storage_bytes(&row.secret, &directory.config()?)?
-        .finish(&issued)
+        .finalize(&issued)
         .context("invalid issuance response")?;
     let credential = Credential {
         name: credential.clone(),

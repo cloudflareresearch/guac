@@ -1,27 +1,24 @@
 //! Browser client bindings. Secret storage and HTTP remain the host's responsibility.
 //!
-//! Protocol messages travel as HTTP header values: pass `WWW-Authenticate`
-//! and `Mole-Credential` as received, send `authorization` as `Authorization`.
-//! Grant bodies are bytes with `ENDORSEMENT_REQUEST`/`ENDORSEMENT_RESPONSE`
-//! media types.
+//! Protocol messages travel in HTTP request/response bodies with the media types
+//! returned by `endorsementRequestType()` and `credentialRequestType()`; spend
+//! challenges arrive in `Mole-Spend-Challenge`.
 //!
 //! Errors are `Error` objects whose `code` is an `ErrorCode`.
 //!
 //! Treat stored snapshots as secrets. Do not reuse consumed state or share it
 //! across tabs or workers.
 //!
-//! Every call is synchronous and CPU-bound (a presentation takes tens of
-//! milliseconds): run the module in a Web Worker and reuse configurations.
+//! Every call is synchronous and CPU-bound: run the module in a Web Worker and
+//! reuse configurations.
+
+use std::num::NonZeroU16;
 
 use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
-use crate::{
-    Error,
-    http::{self, Authorization, Challenge, CredentialField},
-    protocol,
-};
+use crate::{Error, http, protocol};
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
@@ -29,8 +26,6 @@ const TYPES: &str = r#"
 export type ErrorCode = 'configuration' | 'malformed' | 'unsupported' | 'mismatch'
   | 'challenge' | 'replay' | 'retired' | 'amount' | 'session' | 'storage' | 'entropy'
   | 'endorsement' | 'credential' | 'consumed' | 'missing';
-/** On `continue`, send the grant's updated `request` and store its new state. */
-export type GrantOutcome = { kind: 'continue' } | { kind: 'complete'; endorsements: Endorsement[] };
 export type PresentationOutcome = { kind: 'replaced'; credential: Credential } | { kind: 'consumed' };
 "#;
 
@@ -79,7 +74,7 @@ fn consumed(what: &str) -> JsValue {
     js_error(&format!("{what} already consumed"), "consumed")
 }
 
-fn public_key(bytes: &[u8]) -> Result<[u8; 33], Error> {
+fn public_key<const N: usize>(bytes: &[u8]) -> Result<&[u8; N], Error> {
     bytes
         .try_into()
         .map_err(|_| Error::Configuration("public key length"))
@@ -90,20 +85,31 @@ fn secret(bytes: Vec<u8>) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(bytes)
 }
 
-/// `Mole-Credential` as returned by `Headers.get`; `null` carries no decision.
-fn credential_field(value: Option<String>) -> Result<CredentialField, JsValue> {
-    CredentialField::parse(value.as_deref())?.ok_or_else(|| {
-        js_error(
-            "response carries no Mole-Credential; pending state retained",
-            "missing",
-        )
-    })
+/// Overwrites the Wasm shadow stack below the caller with volatile zeros so
+/// moved-from secret structs do not linger in linear memory.
+#[inline(never)]
+fn scrub_stack() {
+    let mut pad = Zeroizing::new([0u8; 4096]);
+    std::hint::black_box(&mut pad);
 }
 
-/// `Content-Type` of grant requests.
+#[inline(never)]
+fn with_scrub<T>(f: impl FnOnce() -> T) -> T {
+    let out = f();
+    scrub_stack();
+    out
+}
+
+/// `Content-Type` of endorsement issuance requests.
 #[wasm_bindgen(js_name = endorsementRequestType)]
 pub fn endorsement_request_type() -> String {
     http::ENDORSEMENT_REQUEST.into()
+}
+
+/// `Content-Type` of credential issuance requests.
+#[wasm_bindgen(js_name = credentialRequestType)]
+pub fn credential_request_type() -> String {
+    http::CREDENTIAL_REQUEST.into()
 }
 
 #[wasm_bindgen]
@@ -113,7 +119,20 @@ pub struct AnchorConfig(crate::AnchorConfig);
 impl AnchorConfig {
     #[wasm_bindgen(constructor)]
     pub fn new(key: &[u8], epoch: Vec<u8>) -> Result<AnchorConfig, JsValue> {
-        Ok(Self(crate::AnchorConfig::new(&public_key(key)?, epoch)?))
+        Ok(Self(crate::AnchorConfig::new(public_key(key)?, epoch)?))
+    }
+
+    /// Starts a 1-RTT endorsement issuance request with this Anchor.
+    #[wasm_bindgen(js_name = requestEndorsement)]
+    pub fn request_endorsement(&self) -> Result<PendingEndorsement, JsValue> {
+        with_scrub(|| {
+            let (request, pending) = self.0.request_endorsement()?;
+            Ok(PendingEndorsement {
+                config: self.0.clone(),
+                request,
+                pending: Some(pending.to_storage_bytes()),
+            })
+        })
     }
 }
 
@@ -126,32 +145,30 @@ impl ModeratorConfig {
     pub fn without_endorsement(
         endpoint: &str,
         key: &[u8],
-        balance_bits: u8,
         context: Vec<u8>,
         retention: u64,
     ) -> Result<ModeratorConfig, JsValue> {
         Ok(Self(crate::ModeratorConfig::new(
             endpoint,
-            &public_key(key)?,
-            balance_bits,
+            public_key(key)?,
             context,
             crate::EndorsementPolicy::NotRequired,
             retention,
         )?))
     }
 
-    /// Anchor keys are concatenated 33-byte public keys in their advertised order.
+    /// Anchor keys are concatenated VOLE-IHAT public keys in their advertised order.
     #[wasm_bindgen(js_name = withEndorsements)]
     pub fn with_endorsements(
         endpoint: &str,
         key: &[u8],
-        balance_bits: u8,
         context: Vec<u8>,
         retention: u64,
         anchor_keys: &[u8],
         epoch: &[u8],
+        presentation_limit: u16,
     ) -> Result<ModeratorConfig, JsValue> {
-        let (keys, remainder) = anchor_keys.as_chunks::<33>();
+        let (keys, remainder) = anchor_keys.as_chunks::<{ vole_mole::ihat::PUBLIC_KEY_BYTES }>();
         if !remainder.is_empty() {
             return Err(Error::Configuration("Anchor public key length").into());
         }
@@ -160,51 +177,92 @@ impl ModeratorConfig {
         {
             return Err(Error::Configuration("Anchor configuration too large").into());
         }
+        let presentation_limit = NonZeroU16::new(presentation_limit)
+            .ok_or(Error::Configuration("presentation limit"))?;
         let anchors = keys
             .iter()
-            .map(|key| crate::AnchorConfig::new(&public_key(key)?, epoch.to_vec()))
+            .map(|key| crate::AnchorConfig::new(key, epoch.to_vec()))
             .collect::<Result<Vec<_>, Error>>()?;
-        let policy = crate::EndorsementPolicy::Required(crate::AnchorSet::new(&anchors)?);
+        let policy = crate::EndorsementPolicy::Required(crate::AnchorSet::new(
+            &anchors,
+            presentation_limit,
+        )?);
         Ok(Self(crate::ModeratorConfig::new(
             endpoint,
-            &public_key(key)?,
-            balance_bits,
+            public_key(key)?,
             context,
             policy,
             retention,
         )?))
     }
 
-    /// The Redeem & Issue endpoint, which also answers recovery.
+    /// The Moderator endpoint URL.
     #[wasm_bindgen(getter)]
     pub fn endpoint(&self) -> String {
         self.0.endpoint().to_string()
     }
+
+    /// The Moderator's ASCII-serialized origin.
+    #[wasm_bindgen(getter)]
+    pub fn origin(&self) -> String {
+        self.0.origin().to_owned()
+    }
+
+    /// Starts credential issuance for a Moderator whose policy is `NotRequired`.
+    #[wasm_bindgen(js_name = requestCredential)]
+    pub fn request_credential(&self) -> Result<PendingIssuance, JsValue> {
+        with_scrub(|| {
+            let (request, pending) = self.0.request_credential()?;
+            Ok(PendingIssuance {
+                config: self.0.clone(),
+                request,
+                pending: Some(pending.to_storage_bytes()),
+            })
+        })
+    }
 }
 
 #[wasm_bindgen]
-pub struct PendingGrant {
+pub struct PendingEndorsement {
+    config: crate::AnchorConfig,
     request: protocol::EndorsementRequest,
-    pending: Option<crate::PendingGrant>,
-}
-
-/// Asks for up to `count` (1 to 65535) endorsements; the Anchor may grant fewer.
-#[wasm_bindgen(js_name = startGrant)]
-pub fn start_grant(configuration: &AnchorConfig, count: u16) -> Result<PendingGrant, JsValue> {
-    let count = std::num::NonZeroU16::new(count).ok_or(crate::Error::Malformed)?;
-    let (request, pending) = crate::Client.start_grant(&configuration.0, count);
-    Ok(PendingGrant {
-        request,
-        pending: Some(pending),
-    })
+    pending: Option<Zeroizing<Vec<u8>>>,
 }
 
 #[wasm_bindgen]
-impl PendingGrant {
+impl PendingEndorsement {
+    /// The request body; send it with `endorsementRequestType()`.
+    #[wasm_bindgen(getter)]
+    pub fn request(&self) -> Vec<u8> {
+        self.request.to_bytes()
+    }
+
+    /// A wrong `Content-Type` or malformed body retains this pending state; an
+    /// invalid cryptographic response consumes it.
+    pub fn finalize(
+        &mut self,
+        response: &[u8],
+        content_type: &str,
+    ) -> Result<Endorsement, JsValue> {
+        with_scrub(|| {
+            http::check_content_type(content_type, http::ENDORSEMENT_RESPONSE)?;
+            let response = protocol::EndorsementResponse::from_bytes(response)?;
+            let bytes = self
+                .pending
+                .take()
+                .ok_or_else(|| consumed("endorsement issuance"))?;
+            let pending = crate::PendingEndorsement::from_storage_bytes(&bytes, &self.config)?;
+            Ok(Endorsement(Some(pending.finalize(&response)?)))
+        })
+    }
+
     #[wasm_bindgen(js_name = toStorageBytes)]
     pub fn to_storage_bytes(&self) -> Result<Uint8Array, JsValue> {
-        let pending = self.pending.as_ref().ok_or_else(|| consumed("grant"))?;
-        Ok(Uint8Array::from(pending.to_storage_bytes().as_slice()))
+        let bytes = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| consumed("endorsement issuance"))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     #[wasm_bindgen(js_name = fromStorageBytes)]
@@ -212,58 +270,63 @@ impl PendingGrant {
         bytes: Vec<u8>,
         original_request: &[u8],
         configuration: &AnchorConfig,
-    ) -> Result<PendingGrant, JsValue> {
-        let bytes = secret(bytes);
-        Ok(Self {
-            request: protocol::EndorsementRequest::from_bytes(original_request)?,
-            pending: Some(crate::PendingGrant::from_storage_bytes(
-                &bytes,
-                &configuration.0,
-            )?),
-        })
-    }
-
-    /// The request body; send it with `endorsementRequestType()`.
-    #[wasm_bindgen(getter)]
-    pub fn request(&self) -> Vec<u8> {
-        self.request.to_bytes()
-    }
-
-    /// A wrong `Content-Type` or malformed body retains this grant; an invalid
-    /// response consumes it. `continue` updates this grant in place; `complete`
-    /// consumes it.
-    #[wasm_bindgen(unchecked_return_type = "GrantOutcome")]
-    pub fn advance(&mut self, response: &[u8], content_type: &str) -> Result<JsValue, JsValue> {
-        http::check_content_type(content_type, http::ENDORSEMENT_RESPONSE)?;
-        let response = protocol::EndorsementResponse::from_bytes(response)?;
-        let pending = self.pending.take().ok_or_else(|| consumed("grant"))?;
-        Ok(match pending.advance(&response)? {
-            crate::GrantStep::Continue { request, pending } => {
-                self.request = request;
-                self.pending = Some(pending);
-                outcome("continue", None)
-            }
-            crate::GrantStep::Complete(endorsements) => {
-                let endorsements: js_sys::Array = endorsements
-                    .into_iter()
-                    .map(|endorsement| JsValue::from(Endorsement(Some(endorsement))))
-                    .collect();
-                outcome("complete", Some(("endorsements", endorsements.into())))
-            }
+    ) -> Result<PendingEndorsement, JsValue> {
+        with_scrub(|| {
+            let bytes = secret(bytes);
+            let request = protocol::EndorsementRequest::from_bytes(original_request)?;
+            let pending = crate::PendingEndorsement::from_storage_bytes(&bytes, &configuration.0)?;
+            Ok(Self {
+                config: configuration.0.clone(),
+                request,
+                pending: Some(pending.to_storage_bytes()),
+            })
         })
     }
 }
 
-/// Emptied only by a successful `requestCredential`.
+/// Multi-use endorsement; `present` updates its per-Moderator show counter in place.
 #[wasm_bindgen]
 pub struct Endorsement(Option<crate::Endorsement>);
 
+impl Endorsement {
+    fn endorsement(&self) -> Result<&crate::Endorsement, JsValue> {
+        self.0.as_ref().ok_or_else(|| consumed("endorsement"))
+    }
+
+    fn endorsement_mut(&mut self) -> Result<&mut crate::Endorsement, JsValue> {
+        self.0.as_mut().ok_or_else(|| consumed("endorsement"))
+    }
+}
+
 #[wasm_bindgen]
 impl Endorsement {
+    /// How many more times this endorsement may be presented to `configuration`.
+    #[wasm_bindgen(js_name = remainingPresentations)]
+    pub fn remaining_presentations(&self, configuration: &ModeratorConfig) -> Result<u16, JsValue> {
+        Ok(self
+            .endorsement()?
+            .remaining_presentations(&configuration.0))
+    }
+
+    /// Presents this endorsement to `configuration`. Advances its show counter
+    /// only on success and keeps the endorsement usable for remaining shows.
+    pub fn present(&mut self, configuration: &ModeratorConfig) -> Result<PendingIssuance, JsValue> {
+        with_scrub(|| {
+            let (request, pending) = self.endorsement_mut()?.present(&configuration.0)?;
+            Ok(PendingIssuance {
+                config: configuration.0.clone(),
+                request,
+                pending: Some(pending.to_storage_bytes()),
+            })
+        })
+    }
+
     #[wasm_bindgen(js_name = toStorageBytes)]
     pub fn to_storage_bytes(&self) -> Result<Uint8Array, JsValue> {
-        let endorsement = self.0.as_ref().ok_or_else(|| consumed("endorsement"))?;
-        Ok(Uint8Array::from(endorsement.to_storage_bytes().as_slice()))
+        with_scrub(|| {
+            let bytes = self.endorsement()?.to_storage_bytes();
+            Ok(Uint8Array::from(bytes.as_slice()))
+        })
     }
 
     #[wasm_bindgen(js_name = fromStorageBytes)]
@@ -271,135 +334,96 @@ impl Endorsement {
         bytes: Vec<u8>,
         configuration: &AnchorConfig,
     ) -> Result<Endorsement, JsValue> {
-        let bytes = secret(bytes);
-        Ok(Self(Some(crate::Endorsement::from_storage_bytes(
-            &bytes,
-            &configuration.0,
-        )?)))
+        with_scrub(|| {
+            let bytes = secret(bytes);
+            Ok(Self(Some(crate::Endorsement::from_storage_bytes(
+                &bytes,
+                &configuration.0,
+            )?)))
+        })
     }
 }
 
-/// Emptied by `finish` once the response field parses.
+/// Emptied by `finalize` once the response header and body framing validate.
 #[wasm_bindgen]
 pub struct PendingIssuance {
-    authorization: String,
-    pending: Option<crate::PendingIssuance>,
-}
-
-impl PendingIssuance {
-    fn pending(&self) -> Result<&crate::PendingIssuance, JsValue> {
-        self.pending.as_ref().ok_or_else(|| consumed("issuance"))
-    }
-}
-
-/// Requests a credential from a Moderator that requires no endorsement.
-/// `www_authenticate` is the Redeem & Issue endpoint's challenge field.
-#[wasm_bindgen(js_name = requestCredential)]
-pub fn request_credential(
-    configuration: &ModeratorConfig,
-    www_authenticate: &str,
-) -> Result<PendingIssuance, JsValue> {
-    request(configuration, www_authenticate, None)
-}
-
-#[wasm_bindgen]
-impl Endorsement {
-    /// Redeems this endorsement. Consumed only on success; on error it stays usable.
-    #[wasm_bindgen(js_name = requestCredential)]
-    pub fn request_credential(
-        &mut self,
-        configuration: &ModeratorConfig,
-        www_authenticate: &str,
-    ) -> Result<PendingIssuance, JsValue> {
-        request(configuration, www_authenticate, Some(self))
-    }
-}
-
-// wasm-bindgen cannot take `Option<&mut Endorsement>`, hence two entry points.
-fn request(
-    configuration: &ModeratorConfig,
-    www_authenticate: &str,
-    endorsement: Option<&mut Endorsement>,
-) -> Result<PendingIssuance, JsValue> {
-    let challenges = Challenge::parse([www_authenticate]);
-    let challenge = Challenge::redemption(&challenges, &configuration.0).ok_or(Error::Challenge)?;
-    let (input, slot) = match endorsement {
-        Some(handle) => {
-            let endorsement = handle.0.take().ok_or_else(|| consumed("endorsement"))?;
-            (crate::IssuanceInput::Endorsement(endorsement), Some(handle))
-        }
-        None => (crate::IssuanceInput::WithoutEndorsement, None),
-    };
-    match crate::Client.request_credential(input, &configuration.0, challenge) {
-        Ok((request, pending)) => Ok(PendingIssuance {
-            authorization: Authorization::Issue(request).to_string(),
-            pending: Some(pending),
-        }),
-        Err(failure) => {
-            if let (Some(handle), crate::IssuanceInput::Endorsement(endorsement)) =
-                (slot, *failure.input)
-            {
-                handle.0 = Some(endorsement);
-            }
-            Err(failure.error.into())
-        }
-    }
+    config: crate::ModeratorConfig,
+    request: protocol::CredentialRequest,
+    pending: Option<Zeroizing<Vec<u8>>>,
 }
 
 #[wasm_bindgen]
 impl PendingIssuance {
-    /// The `Authorization` value to POST to the Redeem & Issue endpoint.
+    /// The request body; send it with `credentialRequestType()`.
     #[wasm_bindgen(getter)]
-    pub fn authorization(&self) -> String {
-        self.authorization.clone()
+    pub fn request(&self) -> Vec<u8> {
+        self.request.to_bytes()
     }
 
-    /// `mole_credential` is the response's `Mole-Credential` field. A missing
-    /// or malformed field retains the pending state; an invalid issuance
-    /// response consumes it, since issuance has no recovery.
-    pub fn finish(&mut self, mole_credential: Option<String>) -> Result<Credential, JsValue> {
-        let CredentialField::Response(response) = credential_field(mole_credential)? else {
-            return Err(Error::Malformed.into());
-        };
-        let pending = self.pending.take().ok_or_else(|| consumed("issuance"))?;
-        Ok(Credential(Some(pending.finish(&response)?)))
+    /// A wrong `Content-Type` or malformed body retains this pending state; an
+    /// invalid cryptographic response consumes it.
+    pub fn finalize(&mut self, response: &[u8], content_type: &str) -> Result<Credential, JsValue> {
+        with_scrub(|| {
+            http::check_content_type(content_type, http::CREDENTIAL_RESPONSE)?;
+            let response = protocol::CredentialResponse::from_bytes(response)?;
+            let bytes = self.pending.take().ok_or_else(|| consumed("issuance"))?;
+            let pending = crate::PendingIssuance::from_storage_bytes(&bytes, &self.config)?;
+            Ok(Credential(Some(pending.finalize(&response)?)))
+        })
     }
 
     #[wasm_bindgen(js_name = toStorageBytes)]
     pub fn to_storage_bytes(&self) -> Result<Uint8Array, JsValue> {
-        Ok(Uint8Array::from(
-            self.pending()?.to_storage_bytes().as_slice(),
-        ))
+        let bytes = self.pending.as_ref().ok_or_else(|| consumed("issuance"))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     #[wasm_bindgen(js_name = fromStorageBytes)]
     pub fn from_storage_bytes(
         bytes: Vec<u8>,
-        authorization: &str,
+        original_request: &[u8],
         configuration: &ModeratorConfig,
     ) -> Result<PendingIssuance, JsValue> {
-        let bytes = secret(bytes);
-        let Some(Authorization::Issue(request)) = Authorization::parse(authorization)? else {
-            return Err(Error::Malformed.into());
-        };
-        let pending = crate::PendingIssuance::from_storage_bytes(&bytes, &configuration.0)?;
-        if !pending.binds(&request) {
-            return Err(Error::Mismatch.into());
-        }
-        Ok(Self {
-            authorization: authorization.to_owned(),
-            pending: Some(pending),
+        with_scrub(|| {
+            let bytes = secret(bytes);
+            let request = protocol::CredentialRequest::from_bytes(original_request)?;
+            let pending = crate::PendingIssuance::from_storage_bytes(&bytes, &configuration.0)?;
+            if !pending.binds(&request) {
+                return Err(Error::Mismatch.into());
+            }
+            Ok(Self {
+                config: configuration.0.clone(),
+                request,
+                pending: Some(pending.to_storage_bytes()),
+            })
         })
     }
 }
 
-/// Emptied only by a successful `present`.
+/// Emptied only by a successful `present` or `presentChallenge`.
 #[wasm_bindgen]
 pub struct Credential(Option<crate::Credential>);
 
 impl Credential {
     fn credential(&self) -> Result<&crate::Credential, JsValue> {
         self.0.as_ref().ok_or_else(|| consumed("credential"))
+    }
+
+    fn present_with(
+        &mut self,
+        challenge: &protocol::CredentialChallenge,
+    ) -> Result<PendingPresentation, JsValue> {
+        with_scrub(|| {
+            let credential = self.0.take().ok_or_else(|| consumed("credential"))?;
+            let config = credential.configuration().clone();
+            match credential.present(challenge) {
+                Ok(pending) => Ok(PendingPresentation::new(config, pending)),
+                Err(failure) => {
+                    self.0 = Some(failure.credential);
+                    Err(failure.error.into())
+                }
+            }
+        })
     }
 }
 
@@ -410,29 +434,41 @@ impl Credential {
         Ok(self.credential()?.balance())
     }
 
-    /// Answers the protected resource's `WWW-Authenticate` field. Consumes
-    /// this credential only on success; on error it stays usable.
-    pub fn present(&mut self, www_authenticate: &str) -> Result<PendingPresentation, JsValue> {
-        let challenges = Challenge::parse([www_authenticate]);
-        let challenge = Challenge::presentation(&challenges, self.credential()?.configuration())
-            .ok_or(Error::Challenge)?;
-        let credential = self.0.take().ok_or_else(|| consumed("credential"))?;
-        match crate::Client.present(credential, challenge) {
-            Ok(pending) => Ok(PendingPresentation {
-                pending: Some(pending),
-            }),
-            Err(failure) => {
-                self.0 = Some(failure.credential);
-                Err(failure.error.into())
-            }
-        }
+    /// Answers a `Mole-Spend-Challenge` header value. Consumes this credential
+    /// only on success; on error it stays usable.
+    pub fn present(
+        &mut self,
+        mole_spend_challenge: &str,
+        origin_base: Option<String>,
+    ) -> Result<PendingPresentation, JsValue> {
+        let base = origin_base
+            .as_deref()
+            .map(url::Url::parse)
+            .transpose()
+            .map_err(|_| Error::Malformed)?;
+        let spend_challenge = http::SpendChallenge::parse(mole_spend_challenge, base.as_ref())?;
+        let challenge =
+            spend_challenge.to_credential_challenge(self.credential()?.configuration())?;
+        self.present_with(&challenge)
+    }
+
+    /// Answers a raw binary `CredentialChallenge`. Consumes this credential
+    /// only on success; on error it stays usable.
+    #[wasm_bindgen(js_name = presentChallenge)]
+    pub fn present_challenge(
+        &mut self,
+        challenge_bytes: &[u8],
+    ) -> Result<PendingPresentation, JsValue> {
+        let challenge = protocol::CredentialChallenge::from_bytes(challenge_bytes)?;
+        self.present_with(&challenge)
     }
 
     #[wasm_bindgen(js_name = toStorageBytes)]
     pub fn to_storage_bytes(&self) -> Result<Uint8Array, JsValue> {
-        Ok(Uint8Array::from(
-            self.credential()?.to_storage_bytes().as_slice(),
-        ))
+        with_scrub(|| {
+            let bytes = self.credential()?.to_storage_bytes();
+            Ok(Uint8Array::from(bytes.as_slice()))
+        })
     }
 
     #[wasm_bindgen(js_name = fromStorageBytes)]
@@ -440,21 +476,44 @@ impl Credential {
         bytes: Vec<u8>,
         configuration: &ModeratorConfig,
     ) -> Result<Credential, JsValue> {
-        let bytes = secret(bytes);
-        Ok(Self(Some(crate::Credential::from_storage_bytes(
-            &bytes,
-            &configuration.0,
-        )?)))
+        with_scrub(|| {
+            let bytes = secret(bytes);
+            Ok(Self(Some(crate::Credential::from_storage_bytes(
+                &bytes,
+                &configuration.0,
+            )?)))
+        })
     }
 }
 
 #[wasm_bindgen]
 pub struct PendingPresentation {
-    pending: Option<crate::PendingPresentation>,
+    config: crate::ModeratorConfig,
+    pending: Option<Zeroizing<Vec<u8>>>,
+    presentation: Vec<u8>,
+    spend: u64,
+    max_top_up: u64,
+    recovery_handle: Vec<u8>,
 }
 
 impl PendingPresentation {
-    fn pending(&self) -> Result<&crate::PendingPresentation, JsValue> {
+    fn new(config: crate::ModeratorConfig, pending: crate::PendingPresentation) -> Self {
+        let storage = pending.to_storage_bytes();
+        let presentation = pending.presentation().to_bytes();
+        let spend = pending.spend();
+        let max_top_up = pending.max_top_up();
+        let recovery_handle = pending.recovery_handle().to_bytes();
+        Self {
+            config,
+            pending: Some(storage),
+            presentation,
+            spend,
+            max_top_up,
+            recovery_handle,
+        }
+    }
+
+    fn storage(&self) -> Result<&Zeroizing<Vec<u8>>, JsValue> {
         self.pending
             .as_ref()
             .ok_or_else(|| consumed("presentation"))
@@ -463,49 +522,81 @@ impl PendingPresentation {
 
 #[wasm_bindgen]
 impl PendingPresentation {
-    /// The `Authorization` value for the protected request.
+    /// Raw `CredentialPresentation` bytes.
     #[wasm_bindgen(getter)]
-    pub fn authorization(&self) -> Result<String, JsValue> {
-        Ok(Authorization::Present(self.pending()?.presentation().clone()).to_string())
+    pub fn presentation(&self) -> Result<Vec<u8>, JsValue> {
+        self.storage()?;
+        Ok(self.presentation.clone())
     }
 
-    /// The `Authorization` value for an empty POST to the Redeem & Issue
-    /// endpoint: recovers the recorded update without repeating the operation.
-    #[wasm_bindgen(getter, js_name = recoveryAuthorization)]
-    pub fn recovery_authorization(&self) -> Result<String, JsValue> {
-        Ok(Authorization::Recover(self.pending()?.recovery_handle()).to_string())
+    /// Unpadded base64url encoding of `presentation`, for JSON `/present` bodies.
+    #[wasm_bindgen(getter, js_name = presentationBase64Url)]
+    pub fn presentation_base64url(&self) -> Result<String, JsValue> {
+        self.storage()?;
+        Ok(http::encode_base64url(&self.presentation))
     }
 
-    /// `mole_credential` is the response's `Mole-Credential` field, whatever
-    /// its status. Success consumes this pending state; failure, including a
-    /// missing field, retains it.
+    #[wasm_bindgen(getter)]
+    pub fn spend(&self) -> Result<u64, JsValue> {
+        self.storage()?;
+        Ok(self.spend)
+    }
+
+    #[wasm_bindgen(getter, js_name = maxTopUp)]
+    pub fn max_top_up(&self) -> Result<u64, JsValue> {
+        self.storage()?;
+        Ok(self.max_top_up)
+    }
+
+    /// Raw `RecoveryHandle` bytes for recovering the recorded update.
+    #[wasm_bindgen(getter, js_name = recoveryHandle)]
+    pub fn recovery_handle(&self) -> Result<Vec<u8>, JsValue> {
+        self.storage()?;
+        Ok(self.recovery_handle.clone())
+    }
+
+    /// Finalizes the presentation with the update body. Success consumes this
+    /// pending state; failure, including a missing update, retains it.
     #[wasm_bindgen(unchecked_return_type = "PresentationOutcome")]
-    pub fn finish(&mut self, mole_credential: Option<String>) -> Result<JsValue, JsValue> {
-        let CredentialField::Update(update) = credential_field(mole_credential)? else {
-            return Err(Error::Malformed.into());
-        };
-        let pending = self
-            .pending
-            .take()
-            .ok_or_else(|| consumed("presentation"))?;
-        match pending.finish(&update) {
-            Ok(crate::CredentialOutcome::Replaced(credential)) => Ok(outcome(
-                "replaced",
-                Some(("credential", Credential(Some(credential)).into())),
-            )),
-            Ok(crate::CredentialOutcome::Consumed) => Ok(outcome("consumed", None)),
-            Err(error) => {
-                self.pending = Some(*error.pending);
-                Err(error.error.into())
+    pub fn finalize(
+        &mut self,
+        update: Option<Vec<u8>>,
+        content_type: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        with_scrub(|| {
+            let Some(bytes) = update else {
+                return Err(js_error(
+                    "response carries no credential update; pending state retained",
+                    "missing",
+                ));
+            };
+            if let Some(ct) = content_type.as_deref() {
+                http::check_content_type(ct, http::CREDENTIAL_UPDATE)?;
             }
-        }
+            let update = protocol::CredentialUpdate::from_bytes(&bytes)?;
+            let storage = self
+                .pending
+                .take()
+                .ok_or_else(|| consumed("presentation"))?;
+            let pending = crate::PendingPresentation::from_storage_bytes(&storage, &self.config)?;
+            match pending.finalize(&update) {
+                Ok(crate::CredentialOutcome::Replaced(credential)) => Ok(outcome(
+                    "replaced",
+                    Some(("credential", Credential(Some(credential)).into())),
+                )),
+                Ok(crate::CredentialOutcome::Consumed) => Ok(outcome("consumed", None)),
+                Err(error) => {
+                    self.pending = Some(storage);
+                    Err(error.error.into())
+                }
+            }
+        })
     }
 
     #[wasm_bindgen(js_name = toStorageBytes)]
     pub fn to_storage_bytes(&self) -> Result<Uint8Array, JsValue> {
-        Ok(Uint8Array::from(
-            self.pending()?.to_storage_bytes().as_slice(),
-        ))
+        let bytes = self.storage()?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     #[wasm_bindgen(js_name = fromStorageBytes)]
@@ -513,12 +604,10 @@ impl PendingPresentation {
         bytes: Vec<u8>,
         configuration: &ModeratorConfig,
     ) -> Result<PendingPresentation, JsValue> {
-        let bytes = secret(bytes);
-        Ok(Self {
-            pending: Some(crate::PendingPresentation::from_storage_bytes(
-                &bytes,
-                &configuration.0,
-            )?),
+        with_scrub(|| {
+            let bytes = secret(bytes);
+            let pending = crate::PendingPresentation::from_storage_bytes(&bytes, &configuration.0)?;
+            Ok(Self::new(configuration.0.clone(), pending))
         })
     }
 }

@@ -2,7 +2,7 @@
 name = "guac"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "MOLE endorsement and credential flows"
 license = "Apache-2.0"
 repository = "https://github.com/cloudflareresearch/guac"
@@ -17,11 +17,11 @@ default-members = ["."]
 resolver = "3"
 
 [features]
-browser = ["act/wasm_js", "ec_ihat/wasm_js", "getrandom/wasm_js", "dep:wasm-bindgen", "dep:js-sys"]
+browser = ["getrandom/wasm_js", "dep:wasm-bindgen", "dep:js-sys"]
 
 [dependencies]
-act = { package = "ec-act", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "8cf522ca697e804374d0397e782de33d7bd0f862" }
-ec_ihat = { package = "ec-ihat", git = "https://github.com/Moderation-of-unLinkable-Endorsements/mole-p256-rs", rev = "8cf522ca697e804374d0397e782de33d7bd0f862" }
+vole_mole = { package = "vole-mole", git = "https://github.com/thibmeu/vole-mole-rs", rev = "f104b45a81848c8e2025e14c83bdfbfdee3c68b1" }
+rand_core = { version = "0.10", default-features = false }
 base64 = "0.23"
 getrandom = "0.4"
 http-auth = { version = "0.1.10", default-features = false }

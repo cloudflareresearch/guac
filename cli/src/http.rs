@@ -13,12 +13,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use guac::http::{Challenge, CredentialField};
+use guac::http::{SpendChallenge, SpendProof};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// Internal protocol responses are small; larger bodies are rejected.
-const MAX_INTERNAL_BODY: u64 = 1024 * 1024;
+/// Internal protocol responses (including Anchor/Moderator directories with UOV keys).
+const MAX_INTERNAL_BODY: u64 = 8 * 1024 * 1024;
 
 pub fn encode(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -142,15 +142,32 @@ impl Head {
         self.all(name).next()
     }
 
-    /// Supported `Mole` challenges, in order; malformed ones are skipped.
-    pub fn challenges(&self) -> Vec<Challenge> {
-        Challenge::parse(self.all("www-authenticate"))
+    /// `Mole-Spend-Challenge`; `None` when absent.
+    pub fn spend_challenge(&self, base: Option<&Url>) -> Result<Option<SpendChallenge>> {
+        let mut values = self.all("mole-spend-challenge");
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            bail!("multiple Mole-Spend-Challenge headers");
+        }
+        SpendChallenge::parse(first, base)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("malformed Mole-Spend-Challenge: {e}"))
     }
 
-    /// `Mole-Credential`; `None` when absent, which carries no decision.
-    pub fn mole_credential(&self) -> Result<Option<CredentialField>> {
-        CredentialField::parse(self.all("mole-credential"))
-            .map_err(|e| anyhow::anyhow!("malformed Mole-Credential: {e}"))
+    /// `Mole-Spend-Proof`; `None` when absent.
+    pub fn spend_proof(&self) -> Result<Option<SpendProof>> {
+        let mut values = self.all("mole-spend-proof");
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            bail!("multiple Mole-Spend-Proof headers");
+        }
+        SpendProof::parse(first)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("malformed Mole-Spend-Proof: {e}"))
     }
 }
 
@@ -292,16 +309,19 @@ mod tests {
         let path = scratch
             .write(
                 "h",
-                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 401\r\nwww-authenticate: Basic realm=x\r\nWWW-Authenticate: Mole endorse-0002=\"\", realm=\"moderator\"\r\nMole-Credential: update-0001=\"\"\r\n\r\n",
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 401\r\nWWW-Authenticate: Mole 0\r\nMole-Spend-Challenge: moderator_url=\"https://mod.example/\", response_url=\"/r\", spend=2, max-top-up=1, spend_context=\"AA\"\r\nMole-Spend-Proof: proof=\"AQ\", close_context=\"Ag\"\r\n\r\n",
             )
             .unwrap();
         let head = Head::read(&path).unwrap().unwrap();
         assert_eq!(head.status, 401);
-        assert_eq!(head.challenges(), [Challenge::Endorse]);
-        assert!(matches!(
-            head.mole_credential().unwrap(),
-            Some(CredentialField::Update(_))
-        ));
+        let base = Url::parse("https://origin.example/op").unwrap();
+        let ch = head.spend_challenge(Some(&base)).unwrap().unwrap();
+        assert_eq!(ch.spend(), 2);
+        assert_eq!(ch.max_top_up(), 1);
+        assert_eq!(ch.response_url().as_str(), "https://origin.example/r");
+        let sp = head.spend_proof().unwrap().unwrap();
+        assert_eq!(sp.proof(), &[1]);
+        assert_eq!(sp.close_context(), Some(&[2][..]));
         assert_eq!(decode("AQ=="), None);
         assert_eq!(decode("AR"), None); // Noncanonical trailing bits.
     }
