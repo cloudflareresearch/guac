@@ -4,7 +4,7 @@
 //! Guac owns the exchange: it fetches the challenge with the request itself,
 //! presents the credential to the Moderator's `/present` endpoint, saves the
 //! exact request beside the pending presentation before sending, forwards the
-//! resulting `Mole-Spend-Proof` to the Origin, and settles any delayed
+//! resulting `Mole-Spend-Receipt` to the Origin, and settles any delayed
 //! `/finalize` update before releasing the body. Only a documented subset of
 //! curl options is accepted, so Guac controls headers, redirects, retries and
 //! output.
@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use guac::{
     CredentialOutcome, PendingPresentation,
-    http::{SpendChallenge, SpendProof},
+    http::{SpendChallenge, SpendReceipt},
     protocol::CredentialUpdate,
 };
 use serde::{Deserialize, Serialize};
@@ -33,9 +33,6 @@ use crate::{
     remote::b64,
     store::{self, Credential, Pending, PendingRow, Put, Store, Take},
 };
-
-/// `Content-Type` for lookup-only presentation recovery requests.
-const RECOVERY_REQUEST: &str = "application/mole-recovery-request";
 
 /// Request bodies and header files are snapshotted; this bounds each.
 const MAX_SNAPSHOT: u64 = 16 * 1024 * 1024;
@@ -129,9 +126,9 @@ fn no_reserved_headers(lines: &str) -> Result<()> {
             if trimmed.eq_ignore_ascii_case("authorization") {
                 bail!("guac curl reserves Authorization; remove your Authorization header");
             }
-            if trimmed.eq_ignore_ascii_case("mole-spend-proof") {
+            if trimmed.eq_ignore_ascii_case("mole-spend-receipt") {
                 bail!(
-                    "guac curl sets Mole-Spend-Proof itself; remove your Mole-Spend-Proof header"
+                    "guac curl sets Mole-Spend-Receipt itself; remove your Mole-Spend-Receipt header"
                 );
             }
         }
@@ -261,12 +258,12 @@ impl SavedRequest {
         })
     }
 
-    /// curl arguments; `spend_proof` travels in a private header file.
+    /// curl arguments; `spend_receipt` travels in a private header file.
     fn argv(
         &self,
         scratch: &Scratch,
         tag: &str,
-        spend_proof: Option<&str>,
+        spend_receipt: Option<&str>,
     ) -> Result<Vec<OsString>> {
         let mut argv: Vec<OsString> = vec![
             "--no-progress-meter".into(),
@@ -289,12 +286,12 @@ impl SavedRequest {
                 }
             });
         }
-        if let Some(spend_proof) = spend_proof {
+        if let Some(spend_receipt) = spend_receipt {
             argv.push("-H".into());
             let mut at = OsString::from("@");
             at.push(scratch.write(
-                &format!("{tag}.spend_proof"),
-                format!("Mole-Spend-Proof: {spend_proof}\n").as_bytes(),
+                &format!("{tag}.spend_receipt"),
+                format!("Mole-Spend-Receipt: {spend_receipt}\n").as_bytes(),
             )?);
             argv.push(at);
         }
@@ -399,7 +396,7 @@ pub fn run(
             cost,
             spend_challenge_header: sc.to_string(),
             presentation: pending.presentation().to_bytes(),
-            spend_proof: None,
+            spend_receipt: None,
             request: Box::new(request),
         },
         secret: pending.to_storage_bytes(),
@@ -419,63 +416,91 @@ pub fn run(
 }
 
 enum SettlementStep {
-    /// Moderator settled immediately and returned the spend proof; credential
+    /// Moderator settled immediately and returned the spend receipt; credential
     /// update is already saved in local storage.
-    Immediate { proof: Vec<u8> },
+    Immediate { receipt: Vec<u8> },
     /// Moderator recovered an already-accepted presentation (HTTP 409).
     Recovered,
     /// Moderator held the presentation for delayed `/finalize` after the Origin runs.
-    Delayed { proof: Vec<u8> },
+    Delayed { receipt: Vec<u8> },
+}
+
+enum ExchangeError {
+    /// Server rejected with 4xx (not 409); pending presentation was discarded.
+    Discarded(anyhow::Error),
+    /// Network/5xx/unexpected error; pending presentation stays held (exit 75).
+    Held(anyhow::Error),
 }
 
 fn present_to_moderator(
     store: &mut Store,
     row: &PendingRow,
     out: &Output,
-) -> Result<SettlementStep> {
+) -> std::result::Result<SettlementStep, ExchangeError> {
     let Pending::Presentation {
         directory,
         spend_challenge_header,
         presentation,
-        spend_proof,
+        spend_receipt,
         request,
         ..
     } = &row.record
     else {
-        bail!("`{}` is not a presentation", row.id);
+        return Err(ExchangeError::Held(anyhow::anyhow!(
+            "`{}` is not a presentation",
+            row.id
+        )));
     };
-    if let Some(proof) = spend_proof {
+    if let Some(receipt) = spend_receipt {
         return Ok(SettlementStep::Delayed {
-            proof: proof.clone(),
+            receipt: receipt.clone(),
         });
     }
-    let sc = SpendChallenge::parse(spend_challenge_header, Some(request.url()))?;
+    let sc = SpendChallenge::parse(spend_challenge_header, Some(request.url()))
+        .map_err(|e| ExchangeError::Held(e.into()))?;
     let payload = serde_json::to_vec(&json!({
         "origin": request.url().origin().ascii_serialization(),
         "spend": sc.spend(),
         "max_top_up": sc.max_top_up(),
         "spend_context": http::encode(sc.spend_context()),
         "presentation": http::encode(presentation),
-    }))?;
+    }))
+    .map_err(|e| ExchangeError::Held(e.into()))?;
     let response = http::request(
         "POST",
         &directory.present_uri,
         directory.access,
         &[
-            "Content-Type: application/json".into(),
-            "Accept: application/json".into(),
+            format!("Content-Type: {}", guac::http::PRESENTATION_AND_UPDATE),
+            format!("Accept: {}", guac::http::RECEIPT_AND_UPDATE),
         ],
         Some(&payload),
-    )?;
+    )
+    .map_err(ExchangeError::Held)?;
+    if (400..500).contains(&response.head.status) && response.head.status != 409 {
+        let _ = store.transition(Some(Take::Pending(&row.id)), None);
+        return Err(ExchangeError::Discarded(anyhow::anyhow!(
+            "Moderator rejected presentation (HTTP {}): {}",
+            response.head.status,
+            String::from_utf8_lossy(&response.body).trim()
+        )));
+    }
     if !matches!(response.head.status, 200 | 409) {
-        bail!(
+        return Err(ExchangeError::Held(anyhow::anyhow!(
             "Moderator refused presentation (HTTP {}): {}",
             response.head.status,
             String::from_utf8_lossy(&response.body).trim()
-        );
+        )));
     }
-    let value: Value =
-        serde_json::from_slice(&response.body).context("Moderator /present did not return JSON")?;
+    guac::http::check_content_type(
+        response.head.first("content-type").unwrap_or(""),
+        guac::http::RECEIPT_AND_UPDATE,
+    )
+    .context("Moderator /present answered with the wrong media type")
+    .map_err(ExchangeError::Held)?;
+    let value: Value = serde_json::from_slice(&response.body)
+        .context("Moderator /present did not return JSON")
+        .map_err(ExchangeError::Held)?;
     let update = value
         .get("update")
         .and_then(Value::as_str)
@@ -483,30 +508,36 @@ fn present_to_moderator(
             let bytes = http::decode(s).context("malformed `update` in Moderator response")?;
             Ok::<_, anyhow::Error>(CredentialUpdate::from_bytes(&bytes)?)
         })
-        .transpose()?;
+        .transpose()
+        .map_err(ExchangeError::Held)?;
     if response.head.status == 409 {
-        let update = update.context("Moderator returned HTTP 409 without a credential update")?;
-        store_update(store, row, &update, out)?;
+        let update = update
+            .context("Moderator returned HTTP 409 without a credential update")
+            .map_err(ExchangeError::Held)?;
+        store_update(store, row, &update, out).map_err(ExchangeError::Held)?;
         return Ok(SettlementStep::Recovered);
     }
-    let proof = value
-        .get("spend_proof")
+    let receipt = value
+        .get("receipt")
         .and_then(Value::as_str)
         .and_then(http::decode)
         .filter(|b| !b.is_empty())
-        .context("Moderator /present omitted a valid `spend_proof`")?;
+        .context("Moderator /present omitted a valid `receipt`")
+        .map_err(ExchangeError::Held)?;
     if let Some(update) = update {
         // Save the updated credential immediately so credits are never stranded
         // if the subsequent Origin request drops.
-        store_update(store, row, &update, out)?;
-        Ok(SettlementStep::Immediate { proof })
+        store_update(store, row, &update, out).map_err(ExchangeError::Held)?;
+        Ok(SettlementStep::Immediate { receipt })
     } else {
         let mut updated = row.record.clone();
-        if let Pending::Presentation { spend_proof, .. } = &mut updated {
-            *spend_proof = Some(proof.clone());
+        if let Pending::Presentation { spend_receipt, .. } = &mut updated {
+            *spend_receipt = Some(receipt.clone());
         }
-        store.update_pending_record(&row.id, &updated)?;
-        Ok(SettlementStep::Delayed { proof })
+        store
+            .update_pending_record(&row.id, &updated)
+            .map_err(ExchangeError::Held)?;
+        Ok(SettlementStep::Delayed { receipt })
     }
 }
 
@@ -517,14 +548,18 @@ pub fn send(store: &mut Store, id: &str, out: &Output) -> Result<ExitCode> {
         bail!("`{id}` is not a presentation");
     };
     let scratch = Scratch::new()?;
-    let step = present_to_moderator(store, &row, out).map_err(|e| held(&row.id, e))?;
+    let step = match present_to_moderator(store, &row, out) {
+        Ok(step) => step,
+        Err(ExchangeError::Discarded(e)) => return Err(e),
+        Err(ExchangeError::Held(e)) => return Err(held(&row.id, e)),
+    };
     match step {
         SettlementStep::Recovered => {
             out.notice("Recovered the credential update of an already-accepted request. The operation was not repeated; its original response is unavailable.");
             Ok(ExitCode::SUCCESS)
         }
-        SettlementStep::Immediate { proof } => {
-            let header = SpendProof::new(proof, None)?.to_string();
+        SettlementStep::Immediate { receipt } => {
+            let header = SpendReceipt::new(receipt)?.to_string();
             let run = http::curl(
                 &scratch,
                 "request",
@@ -538,10 +573,14 @@ pub fn send(store: &mut Store, id: &str, out: &Output) -> Result<ExitCode> {
             }
             Ok(exit(run.exit))
         }
-        SettlementStep::Delayed { proof } => {
-            // Until `/finalize` settles the update, every failure leaves the exchange pending.
-            let run =
-                settle_delayed(store, &row, &scratch, &proof, out).map_err(|e| held(&row.id, e))?;
+        SettlementStep::Delayed { receipt } => {
+            // Until `/finalize` settles the update, network/5xx failures leave the exchange pending;
+            // 4xx from `/finalize` discards it.
+            let run = match settle_delayed(store, &row, &scratch, &receipt, out) {
+                Ok(run) => run,
+                Err(ExchangeError::Discarded(e)) => return Err(e),
+                Err(ExchangeError::Held(e)) => return Err(held(&row.id, e)),
+            };
             request.deliver(&run).context(
                 "the credential update was saved, but the response could not be delivered",
             )?;
@@ -554,57 +593,87 @@ fn settle_delayed(
     store: &mut Store,
     row: &PendingRow,
     scratch: &Scratch,
-    proof: &[u8],
+    receipt: &[u8],
     out: &Output,
-) -> Result<Run> {
+) -> std::result::Result<Run, ExchangeError> {
     let Pending::Presentation {
         directory, request, ..
     } = &row.record
     else {
-        bail!("`{}` is not a presentation", row.id);
+        return Err(ExchangeError::Held(anyhow::anyhow!(
+            "`{}` is not a presentation",
+            row.id
+        )));
     };
     let finalize_uri = directory
         .finalize_uri
         .as_ref()
-        .context("Moderator did not publish a finalize URI for delayed settlement")?;
-    let header = SpendProof::new(proof.to_vec(), None)?.to_string();
-    let run = http::curl(
-        scratch,
-        "request",
-        &request.argv(scratch, "request", Some(&header))?,
-    )?;
+        .context("Moderator did not publish a finalize URI for delayed settlement")
+        .map_err(ExchangeError::Held)?;
+    let header = SpendReceipt::new(receipt.to_vec())
+        .map_err(|e| ExchangeError::Held(e.into()))?
+        .to_string();
+    let argv = request
+        .argv(scratch, "request", Some(&header))
+        .map_err(ExchangeError::Held)?;
+    let run = http::curl(scratch, "request", &argv).map_err(ExchangeError::Held)?;
     replay_stderr(&run);
     let Some(head) = &run.head else {
-        bail!("no response from the server");
+        return Err(ExchangeError::Held(anyhow::anyhow!(
+            "no response from the server"
+        )));
     };
-    let close_context = head
-        .spend_proof()?
-        .and_then(|sp| sp.close_context().map(|b| b.to_vec()));
-    let mut body = json!({ "spend_proof": http::encode(proof) });
-    if let Some(ctx) = close_context {
-        body["close_context"] = json!(http::encode(&ctx));
+    let refund_context = match head.mole_update().map_err(ExchangeError::Held)? {
+        Some(update_hdr) => {
+            if update_hdr.receipt() != receipt {
+                return Err(ExchangeError::Held(anyhow::anyhow!(
+                    "Mole-Update receipt does not match presented receipt"
+                )));
+            }
+            Some(update_hdr.refund_context().to_vec())
+        }
+        None => None,
+    };
+    let mut body = json!({ "receipt": http::encode(receipt) });
+    if let Some(ctx) = refund_context {
+        body["refund_context"] = json!(http::encode(&ctx));
     }
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| ExchangeError::Held(e.into()))?;
     let response = http::request(
         "POST",
         finalize_uri,
         directory.access,
-        &["Content-Type: application/json".into()],
-        Some(&serde_json::to_vec(&body)?),
-    )?;
+        &[
+            format!("Content-Type: {}", guac::http::FINALIZE),
+            format!("Accept: {}", guac::http::UPDATE),
+        ],
+        Some(&body_bytes),
+    )
+    .map_err(ExchangeError::Held)?;
+    if (400..500).contains(&response.head.status) {
+        let _ = store.transition(Some(Take::Pending(&row.id)), None);
+        return Err(ExchangeError::Discarded(anyhow::anyhow!(
+            "Moderator /finalize rejected presentation (HTTP {}): {}",
+            response.head.status,
+            String::from_utf8_lossy(&response.body).trim()
+        )));
+    }
     if response.head.status != 200 {
-        bail!(
+        return Err(ExchangeError::Held(anyhow::anyhow!(
             "Moderator /finalize failed (HTTP {}): {}",
             response.head.status,
             String::from_utf8_lossy(&response.body).trim()
-        );
+        )));
     }
     guac::http::check_content_type(
         response.head.first("content-type").unwrap_or(""),
-        guac::http::CREDENTIAL_UPDATE,
+        guac::http::UPDATE,
     )
-    .context("Moderator /finalize answered with the wrong media type")?;
-    let update = CredentialUpdate::from_bytes(&response.body)?;
-    store_update(store, row, &update, out)?;
+    .context("Moderator /finalize answered with the wrong media type")
+    .map_err(ExchangeError::Held)?;
+    let update =
+        CredentialUpdate::from_bytes(&response.body).map_err(|e| ExchangeError::Held(e.into()))?;
+    store_update(store, row, &update, out).map_err(ExchangeError::Held)?;
     Ok(run)
 }
 
@@ -619,19 +688,25 @@ pub fn recover(store: &mut Store, id: &str, out: &Output) -> Result<()> {
         .finalize_uri
         .as_ref()
         .unwrap_or(&directory.present_uri);
+    let body = serde_json::to_vec(&json!({
+        "recovery": http::encode(&pending.recovery_handle().to_bytes()),
+    }))?;
     let response = http::request(
         "POST",
         recovery_uri,
         directory.access,
-        &[format!("Content-Type: {RECOVERY_REQUEST}")],
-        Some(&pending.recovery_handle().to_bytes()),
+        &[
+            format!("Content-Type: {}", guac::http::FINALIZE),
+            format!("Accept: {}", guac::http::UPDATE),
+        ],
+        Some(&body),
     )
     .map_err(|e| held(id, e))?;
     match response.head.status {
         200 => {
             guac::http::check_content_type(
                 response.head.first("content-type").unwrap_or(""),
-                guac::http::CREDENTIAL_UPDATE,
+                guac::http::UPDATE,
             )
             .context("Moderator recovery answered with the wrong media type")
             .map_err(|e| held(id, e))?;
@@ -731,7 +806,11 @@ mod tests {
             &["-v", "https://a.example/"],
             &["https://a.example/", "https://b.example/"],
             &["-H", "authorization: Basic x", "https://a.example/"],
-            &["-H", "Mole-Spend-Proof: proof=\"AA\"", "https://a.example/"],
+            &[
+                "-H",
+                "Mole-Spend-Receipt: receipt=:AA==:",
+                "https://a.example/",
+            ],
             &["http://a.example/"],
             &["--request=POST", "https://a.example/"],
             &["-o", "a", "-o", "b", "https://a.example/"],

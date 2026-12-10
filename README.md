@@ -13,10 +13,10 @@ Anchors vouch for a Client with 1-RTT, late-bound, multishow VOLE-IHAT endorseme
 ## Features
 
 - Client, Anchor, Verifier, and Moderator roles
-- 1-RTT stateless Anchor issuance (no server-side grant store) and late-bound multishow endorsements
+- 1-RTT stateless Anchor issuance (no server-side grant store), late-bound multishow endorsements, and 2-POST Moderator issuance (`RedemptionChallenge`)
 - 2-stage public verification (`Verifier` / `VerifiedPresentation`) with immediate (`Moderator::process`) or delayed (`Moderator::hold` / `Moderator::finalize_held`) settlement
 - Credentials spend credits, receive refunds/top-ups, and recover lost updates
-- v2 HTTP carriage (`Mole-Spend-Challenge`, `Mole-Spend-Proof`, and typed request/response media types)
+- HTTP carriage (`Mole-Spend-Challenge`, `Mole-Spend-Receipt`, `Mole-Update`, and typed request/response media types)
 - Bring your own I/O: guac handles bytes, you pick the HTTP client, storage and clock
 - Browser client through wasm-bindgen (`browser` feature)
 
@@ -48,7 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = MemoryStore::default();
 
     // Issuance: 8 credits.
-    let (request, pending) = moderator.configuration().request_credential()?;
+    let redemption_challenge = moderator.redemption_challenge(0);
+    let (request, pending) = moderator
+        .configuration()
+        .request_credential(&redemption_challenge)?;
     let outcome = moderator.issue(&store, &request, 8, 0)?;
     let credential = pending.finalize(outcome.response())?;
 

@@ -7,7 +7,7 @@ use guac::{
     PendingIssuance, PendingPresentation, VerifiedPresentation,
     protocol::{
         CredentialChallenge, CredentialPresentation, CredentialRequest, CredentialUpdate,
-        EndorsementRequest, RecoveryHandle,
+        EndorsementRequest, RecoveryHandle, RedemptionChallenge,
     },
     storage::{IssuanceRecord, MemoryStore, PresentationRecord},
     vole_mole,
@@ -50,6 +50,12 @@ fuzz_target!(|bytes: &[u8]| {
 
     if let Ok(req) = EndorsementRequest::from_bytes(bytes) {
         let _ = f.anchor.issue(&req);
+    }
+    if let Ok(ch) = RedemptionChallenge::from_bytes(bytes) {
+        assert_eq!(
+            RedemptionChallenge::from_bytes(&ch.to_bytes()).ok(),
+            Some(ch)
+        );
     }
     if let Ok(req) = CredentialRequest::from_bytes(bytes) {
         let _ = f.moderator.issue(&store, &req, 8, 100);

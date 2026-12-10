@@ -18,6 +18,7 @@ const VOLE_IHAT: u64 = 0x7014;
 const VOLE_ACT: u64 = 0x7015;
 const CIPHERSUITE: &str = "FAEST-EM-128F-UOV-IP";
 const MAX_ANCHORS: usize = 64;
+const MAX_CREDENTIAL_KEYS: usize = 8;
 const DEFAULT_RETENTION: u64 = 300;
 
 /// Base64url serde for byte fields in stored JSON.
@@ -154,7 +155,10 @@ fn get(url: &Url, access: Access) -> Result<Value> {
         "GET",
         url,
         access,
-        &["Accept: application/json".into()],
+        &[format!(
+            "Accept: {}, application/json",
+            guac::http::MODERATOR_CONFIGURATION
+        )],
         None,
     )?;
     if response.head.status != 200 {
@@ -228,13 +232,25 @@ fn optional_link_any(base: &Url, value: &Value, names: &[&str]) -> Result<Option
 
 /// Whether `entry` has type `kind` and either omits `ciphersuite` or names our
 /// ciphersuite. Entries of other types or ciphersuites are skipped.
-fn supported(entry: &Value, type_field: &str, kind: u64) -> bool {
-    entry.get(type_field).and_then(Value::as_u64) == Some(kind)
+fn supported(entry: &Value, type_fields: &[&str], kind: u64) -> bool {
+    type_fields
+        .iter()
+        .find_map(|field| entry.get(*field))
+        .and_then(Value::as_u64)
+        == Some(kind)
         && match entry.get("ciphersuite") {
             None | Some(Value::Null) => true,
             Some(Value::String(suite)) => suite == CIPHERSUITE,
             Some(_) => false,
         }
+}
+
+fn is_issuance_enabled(entry: &Value) -> Result<bool> {
+    match entry.get("issuance") {
+        None => Ok(true),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => bail!("`issuance` must be a boolean"),
+    }
 }
 
 fn parse_presentation_limit(entry: &Value) -> Result<NonZeroU16> {
@@ -254,10 +270,15 @@ fn parse_presentation_limit(entry: &Value) -> Result<NonZeroU16> {
 }
 
 fn accepted(entry: &Value) -> Result<Option<Accepted>> {
-    if entry.get("endorsement-type").and_then(Value::as_u64) == Some(NO_ENDORSEMENT) {
+    if ["endorsement-type", "endorsement_type"]
+        .iter()
+        .find_map(|f| entry.get(*f))
+        .and_then(Value::as_u64)
+        == Some(NO_ENDORSEMENT)
+    {
         return Ok(Some(Accepted::NoEndorsement));
     }
-    if !supported(entry, "endorsement-type", VOLE_IHAT) {
+    if !supported(entry, &["endorsement-type", "endorsement_type"], VOLE_IHAT) {
         return Ok(None);
     }
     let epoch = bytes(entry, "issuance-epoch")?;
@@ -298,7 +319,7 @@ fn accepted(entry: &Value) -> Result<Option<Accepted>> {
 pub fn fetch_anchor(url: &Url, access: Access) -> Result<AnchorDirectory> {
     http::check_url(url)?;
     let value = get(url, access)?;
-    if !supported(&value, "endorsement-type", VOLE_IHAT) {
+    if !supported(&value, &["endorsement-type", "endorsement_type"], VOLE_IHAT) {
         bail!("Anchor configuration uses an unsupported endorsement type or ciphersuite");
     }
     let anchor = AnchorKey {
@@ -322,20 +343,41 @@ pub fn fetch_anchor(url: &Url, access: Access) -> Result<AnchorDirectory> {
 pub fn fetch_moderator(url: &Url, access: Access) -> Result<ModeratorDirectory> {
     http::check_url(url)?;
     let value = get(url, access)?;
-    let entry = field(&value, "credential-keys")?
+    parse_moderator(url, access, &value)
+}
+
+fn parse_moderator(url: &Url, access: Access, value: &Value) -> Result<ModeratorDirectory> {
+    let (keys_name, keys_val) = field_any(value, &["credential_keys", "credential-keys"])?;
+    let keys = keys_val
         .as_array()
-        .context("`credential-keys` is not a list")?
-        .iter()
-        .find(|entry| supported(entry, "credential-type", VOLE_ACT))
-        .context("Moderator configuration has no supported credential key")?;
+        .with_context(|| format!("`{keys_name}` is not a list"))?;
+    if keys.len() > MAX_CREDENTIAL_KEYS {
+        bail!("Moderator configuration has more than {MAX_CREDENTIAL_KEYS} credential keys");
+    }
+    let mut active = None;
+    for entry in keys {
+        if !supported(entry, &["credential_type", "credential-type"], VOLE_ACT) {
+            continue;
+        }
+        if !is_issuance_enabled(entry)? {
+            continue;
+        }
+        if active.replace(entry).is_some() {
+            bail!(
+                "Moderator configuration has multiple credential keys with issuance enabled for the same type and ciphersuite"
+            );
+        }
+    }
+    let entry = active
+        .context("Moderator configuration has no supported credential key with issuance enabled")?;
     let retention = match entry
-        .get("result-retention")
-        .or_else(|| entry.get("result_retention"))
+        .get("result_retention")
+        .or_else(|| entry.get("result-retention"))
     {
         None | Some(Value::Null) => DEFAULT_RETENTION,
-        Some(v) => v.as_u64().context("`result-retention` is not an integer")?,
+        Some(v) => v.as_u64().context("`result_retention` is not an integer")?,
     };
-    let endorsements = field(&value, "endorsements")?
+    let endorsements = field(value, "endorsements")?
         .as_array()
         .context("`endorsements` is not a list")?
         .iter()
@@ -347,11 +389,11 @@ pub fn fetch_moderator(url: &Url, access: Access) -> Result<ModeratorDirectory> 
     let directory = ModeratorDirectory {
         url: url.clone(),
         access,
-        issuance_uri: link_any(url, &value, &["issuance-uri", "issue_url"])?,
-        present_uri: link_any(url, &value, &["present-uri", "present_url"])?,
-        finalize_uri: optional_link_any(url, &value, &["finalize-uri", "finalize_url"])?,
-        key: bytes_any(entry, &["credential-key", "public_key"])?,
-        context: bytes_any(entry, &["credential-context", "credential_context"])?,
+        issuance_uri: link_any(url, value, &["issue_url", "issuance-uri"])?,
+        present_uri: link_any(url, value, &["present_url", "present-uri"])?,
+        finalize_uri: optional_link_any(url, value, &["finalize_url", "finalize-uri"])?,
+        key: bytes_any(entry, &["public_key", "credential-key"])?,
+        context: bytes_any(entry, &["credential_context", "credential-context"])?,
         retention,
         endorsements,
     };
@@ -434,5 +476,81 @@ mod tests {
             "anchor-set": [key],
         });
         assert_eq!(accepted(&other_suite).unwrap(), None);
+    }
+
+    #[test]
+    fn moderator_credential_keys_invariants() {
+        let base =
+            Url::parse("https://mod.example/.well-known/mole-moderator-configuration").unwrap();
+        let retiring = guac::Moderator::from_secret(
+            &[1; vole_mole::act::SECRET_KEY_BYTES],
+            "https://mod.example/issue",
+            b"old-ctx".to_vec(),
+            EndorsementPolicy::NotRequired,
+            60,
+        )
+        .unwrap();
+        let active = guac::Moderator::from_secret(
+            &[2; vole_mole::act::SECRET_KEY_BYTES],
+            "https://mod.example/issue",
+            b"new-ctx".to_vec(),
+            EndorsementPolicy::NotRequired,
+            120,
+        )
+        .unwrap();
+        let key_entry = |m: &guac::Moderator, issuance: bool| {
+            serde_json::json!({
+                "credential_type": VOLE_ACT,
+                "ciphersuite": CIPHERSUITE,
+                "public_key": http::encode(m.configuration().public_key()),
+                "credential_context": http::encode(m.configuration().credential_context()),
+                "result_retention": 120,
+                "issuance": issuance,
+            })
+        };
+        let doc = |keys: Vec<Value>| {
+            serde_json::json!({
+                "issue_url": "/issue",
+                "present_url": "/present",
+                "finalize_url": "/finalize",
+                "credential_keys": keys,
+                "endorsements": [{ "endorsement-type": NO_ENDORSEMENT }],
+            })
+        };
+
+        // Skips retiring ("issuance": false) key and selects the active ("issuance": true) key.
+        let dir = parse_moderator(
+            &base,
+            Access::None,
+            &doc(vec![key_entry(&retiring, false), key_entry(&active, true)]),
+        )
+        .unwrap();
+        assert_eq!(dir.key, active.configuration().public_key());
+        assert_eq!(dir.context, b"new-ctx");
+        assert_eq!(dir.retention, 120);
+        assert_eq!(dir.issuance_uri.as_str(), "https://mod.example/issue");
+        assert_eq!(dir.present_uri.as_str(), "https://mod.example/present");
+        assert_eq!(
+            dir.finalize_uri.as_ref().map(Url::as_str),
+            Some("https://mod.example/finalize")
+        );
+
+        // Rejects duplicate "issuance": true entries for the same (type, ciphersuite).
+        let dup = parse_moderator(
+            &base,
+            Access::None,
+            &doc(vec![key_entry(&retiring, true), key_entry(&active, true)]),
+        );
+        assert!(dup.is_err());
+
+        // Rejects > 8 credential_keys.
+        let mut too_many = vec![key_entry(&retiring, false); MAX_CREDENTIAL_KEYS];
+        too_many.push(key_entry(&active, true));
+        assert!(parse_moderator(&base, Access::None, &doc(too_many)).is_err());
+
+        // Rejects when all supported keys have "issuance": false.
+        assert!(
+            parse_moderator(&base, Access::None, &doc(vec![key_entry(&retiring, false)])).is_err()
+        );
     }
 }

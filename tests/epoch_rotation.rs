@@ -62,11 +62,12 @@ fn previous_epoch_endorsements_redeem_during_rotation() {
     .unwrap();
 
     let store = MemoryStore::default();
+    let challenge = moderator.redemption_challenge(0);
     for (anchor, set, epoch) in [(&old, &old_set, b"day-1"), (&new, &new_set, b"day-2")] {
         let mut endorsement = endorse(anchor);
         let initial_storage = endorsement.to_storage_bytes();
         let cfg = client_config(&moderator, set);
-        let (request, pending) = endorsement.present(&cfg).unwrap();
+        let (request, pending) = endorsement.present(&cfg, &challenge).unwrap();
 
         let issuance = moderator.prepare_issuance(&request, 8, 0).unwrap();
         assert_eq!(issuance.epoch(), Some(&epoch[..]));
@@ -83,7 +84,7 @@ fn previous_epoch_endorsements_redeem_during_rotation() {
         // A different issuance reusing show_index=0 from the same endorsement replays the nullifier.
         let mut restored =
             Endorsement::from_storage_bytes(&initial_storage, anchor.configuration()).unwrap();
-        let (conflicting, _) = restored.present(&cfg).unwrap();
+        let (conflicting, _) = restored.present(&cfg, &challenge).unwrap();
         assert!(matches!(
             moderator.issue(&store, &conflicting, 8, 10),
             Err(Error::Replay)
@@ -93,7 +94,7 @@ fn previous_epoch_endorsements_redeem_during_rotation() {
     // Unknown epoch is rejected in O(1) via the embedded epoch prefix with Error::Mismatch.
     let mut unknown_endorsement = endorse(&unknown);
     let (unknown_req, _) = unknown_endorsement
-        .present(&client_config(&moderator, &unknown_set))
+        .present(&client_config(&moderator, &unknown_set), &challenge)
         .unwrap();
     assert!(matches!(
         moderator.prepare_issuance(&unknown_req, 8, 0),
@@ -107,7 +108,10 @@ fn previous_epoch_endorsements_redeem_during_rotation() {
     // Without accept_previous, a previous-epoch endorsement is rejected with Error::Mismatch.
     let mut old_endorsement = endorse(&old);
     let (old_req, _) = old_endorsement
-        .present(&client_config(&only_new, &old_set))
+        .present(
+            &client_config(&only_new, &old_set),
+            &only_new.redemption_challenge(0),
+        )
         .unwrap();
     assert!(matches!(
         only_new.prepare_issuance(&old_req, 8, 0),

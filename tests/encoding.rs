@@ -1,18 +1,78 @@
 use guac::{
     AnchorConfig, EndorsementPolicy, Error, ModeratorConfig, PendingEndorsement, PendingIssuance,
     http::{
-        CREDENTIAL_REQUEST, CREDENTIAL_RESPONSE, CREDENTIAL_UPDATE, ENDORSEMENT_REQUEST,
-        ENDORSEMENT_RESPONSE, MODERATOR_CONFIGURATION, SpendChallenge, SpendProof,
-        check_content_type, decode_base64url, encode_base64url,
+        ENDORSEMENT_REQUEST, ENDORSEMENT_RESPONSE, FINALIZE, ISSUANCE_REQUEST, ISSUANCE_RESPONSE,
+        MODERATOR_CONFIGURATION, MoleUpdate, PRESENTATION_AND_UPDATE, RECEIPT_AND_UPDATE,
+        SpendChallenge, SpendReceipt, UPDATE, check_content_type, decode_base64url,
+        encode_base64url,
     },
     protocol::{
         CredentialChallenge, CredentialPresentation, CredentialRequest, CredentialUpdate,
-        MAX_MESSAGE_BYTES, NO_ENDORSEMENT, RecoveryHandle, VOLE_IHAT,
+        MAX_MESSAGE_BYTES, NO_ENDORSEMENT, RecoveryHandle, RedemptionChallenge, VOLE_IHAT,
     },
     storage::{IssuanceRecord, PresentationRecord, Settlement},
     url::Url,
     vole_mole,
 };
+
+#[test]
+fn redemption_challenge_encoding_and_rejections() {
+    // NO_ENDORSEMENT (0x0001) || 32-byte redemption_context.
+    let mut none_bytes = vec![0x00, 0x01];
+    none_bytes.extend_from_slice(&[0xaa; 32]);
+    let none = RedemptionChallenge::from_bytes(&none_bytes).unwrap();
+    assert_eq!(none.endorsement_type(), NO_ENDORSEMENT);
+    assert_eq!(none.payload(), &[0xaa; 32]);
+    assert_eq!(none.to_bytes(), none_bytes);
+    assert_eq!(
+        RedemptionChallenge::from_parts(NO_ENDORSEMENT, &[0xaa; 32]).unwrap(),
+        none
+    );
+
+    // VOLE_IHAT (0x7014) || 32-byte redemption_context.
+    let mut ihat_bytes = vec![0x70, 0x14];
+    ihat_bytes.extend_from_slice(&[0xbb; 32]);
+    let ihat = RedemptionChallenge::from_bytes(&ihat_bytes).unwrap();
+    assert_eq!(ihat.endorsement_type(), VOLE_IHAT);
+    assert_eq!(ihat.payload(), &[0xbb; 32]);
+    assert_eq!(ihat.to_bytes(), ihat_bytes);
+
+    // Reserved type 0 and unsupported type.
+    assert!(matches!(
+        RedemptionChallenge::from_parts(0, &[0; 32]),
+        Err(Error::Malformed)
+    ));
+    assert!(matches!(
+        RedemptionChallenge::from_parts(0x0002, &[0; 32]),
+        Err(Error::Unsupported(0x0002))
+    ));
+    let mut unsupported = vec![0x00, 0x02];
+    unsupported.extend_from_slice(&[0; 32]);
+    assert!(matches!(
+        RedemptionChallenge::from_bytes(&unsupported),
+        Err(Error::Unsupported(0x0002))
+    ));
+
+    // Wrong payload / wire lengths (must be exactly 34 bytes).
+    assert!(matches!(
+        RedemptionChallenge::from_parts(VOLE_IHAT, &[0; 31]),
+        Err(Error::Malformed)
+    ));
+    assert!(matches!(
+        RedemptionChallenge::from_parts(VOLE_IHAT, &[0; 33]),
+        Err(Error::Malformed)
+    ));
+    for bad in [
+        &[][..],
+        &ihat_bytes[..33],
+        &[ihat_bytes.as_slice(), &[0]].concat(),
+    ] {
+        assert!(matches!(
+            RedemptionChallenge::from_bytes(bad),
+            Err(Error::Malformed)
+        ));
+    }
+}
 
 #[test]
 fn credential_request_canonical_encoding_and_rejections() {
@@ -274,7 +334,8 @@ fn guac_v3_secret_envelope_validation() {
         60,
     )
     .unwrap();
-    let (_, pending_i) = mod_cfg.request_credential().unwrap();
+    let rch = RedemptionChallenge::from_parts(NO_ENDORSEMENT, &[0; 32]).unwrap();
+    let (_, pending_i) = mod_cfg.request_credential(&rch).unwrap();
     let valid_i = pending_i.to_storage_bytes();
     assert_eq!(&valid_i[..5], b"GUAC\x03");
     assert_eq!(valid_i[5], 4);
@@ -293,7 +354,7 @@ fn guac_v3_secret_envelope_validation() {
 }
 
 #[test]
-fn http_spend_challenge_proof_and_base64url() {
+fn http_spend_challenge_receipt_update_and_base64url() {
     // Canonical base64url rejects padding and non-canonical trailing bits.
     assert_eq!(encode_base64url(&[0]), "AA");
     assert_eq!(decode_base64url("AA").unwrap(), [0]);
@@ -308,52 +369,95 @@ fn http_spend_challenge_proof_and_base64url() {
     let resp_url = Url::parse("https://origin.example/respond?id=1").unwrap();
     let challenge = SpendChallenge::new(mod_url, resp_url, 5, 10, b"ctx".to_vec()).unwrap();
     let header = challenge.to_string();
+    assert!(header.contains("max_top_up=10"));
+    assert!(header.contains("spend_context=:Y3R4:"));
     assert_eq!(SpendChallenge::parse(&header, None).unwrap(), challenge);
 
+    // Accepts both `:base64:` and quoted `"b64url"`, plus `max-top-up` alias.
+    let quoted_b64url = format!(
+        "moderator_url=\"https://mod.example/mole\", response_url=\"https://origin.example/respond?id=1\", spend=5, max-top-up=10, spend_context=\"{}\"",
+        encode_base64url(b"ctx")
+    );
+    assert_eq!(
+        SpendChallenge::parse(&quoted_b64url, None).unwrap(),
+        challenge
+    );
+
     // Loopback HTTP is allowed; non-loopback HTTP and non-HTTP schemes are rejected.
-    let loopback = "moderator_url=\"http://127.0.0.1:8080/m\", response_url=\"http://localhost/r\", spend=1, max-top-up=0, spend_context=\"AA\"";
+    let loopback = "moderator_url=\"http://127.0.0.1:8080/m\", response_url=\"http://localhost/r\", spend=1, max_top_up=0, spend_context=:AA==:";
     assert!(SpendChallenge::parse(loopback, None).is_ok());
 
     for bad in [
         // Duplicate parameters (including max-top-up vs max_top_up).
         format!("{header}, SPEND=5"),
-        format!("{header}, max_top_up=10"),
+        format!("{header}, max-top-up=10"),
         // Non-HTTPS non-loopback URL.
-        "moderator_url=\"http://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max-top-up=0, spend_context=\"AA\"".into(),
-        "moderator_url=\"ftp://127.0.0.1/m\", response_url=\"https://o.example/r\", spend=1, max-top-up=0, spend_context=\"AA\"".into(),
-        // Non-canonical base64url in spend_context.
-        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max-top-up=0, spend_context=\"AB\"".into(),
-        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max-top-up=0, spend_context=\"AA==\"".into(),
+        "moderator_url=\"http://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=:AA==:".into(),
+        "moderator_url=\"ftp://127.0.0.1/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=:AA==:".into(),
+        // Unquoted token for bytes, non-canonical sf-binary, and non-canonical base64url.
+        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=AA".into(),
+        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=:AB==:".into(),
+        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=\"AB\"".into(),
+        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=1, max_top_up=0, spend_context=\"AA==\"".into(),
         // u64 parse overflow.
-        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=18446744073709551616, max-top-up=0, spend_context=\"AA\"".into(),
+        "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=18446744073709551616, max_top_up=0, spend_context=:AA==:".into(),
     ] {
         assert!(matches!(SpendChallenge::parse(&bad, None), Err(Error::Malformed)), "{bad}");
     }
 
     // spend + max_top_up u64 overflow returns Error::Amount.
-    let overflow = "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=18446744073709551615, max-top-up=1, spend_context=\"AA\"";
+    let overflow = "moderator_url=\"https://mod.example/m\", response_url=\"https://o.example/r\", spend=18446744073709551615, max_top_up=1, spend_context=:AA==:";
     assert!(matches!(
         SpendChallenge::parse(overflow, None),
         Err(Error::Amount)
     ));
 
-    // SpendProof roundtrip and rejections.
-    let proof = SpendProof::new(vec![1, 2, 3], Some(vec![4, 5])).unwrap();
-    let header = proof.to_string();
-    assert_eq!(SpendProof::parse(&header).unwrap(), proof);
+    // SpendReceipt (`Mole-Spend-Receipt`) roundtrip and rejections.
+    let receipt = SpendReceipt::new(vec![1, 2, 3]).unwrap();
+    let header = receipt.to_string();
+    assert_eq!(header, "receipt=:AQID:");
+    assert_eq!(SpendReceipt::parse(&header).unwrap(), receipt);
+    assert_eq!(SpendReceipt::parse("receipt=\"AQID\"").unwrap(), receipt);
+    for bad in [
+        "",
+        "receipt=::",
+        "receipt=\"\"",
+        "receipt=AQID",
+        "receipt=:AA==:, RECEIPT=:AA==:",
+        "receipt=:AB==:",
+        "receipt=\"AB\"",
+        "other=:AA==:",
+    ] {
+        assert!(
+            matches!(SpendReceipt::parse(bad), Err(Error::Malformed)),
+            "{bad}"
+        );
+    }
+
+    // MoleUpdate (`Mole-Update`) roundtrip with comma & semicolon and rejections.
+    let update = MoleUpdate::new(vec![1, 2, 3], vec![4, 5]).unwrap();
+    let header = update.to_string();
+    assert_eq!(header, "receipt=:AQID:, refund_context=:BAU=:");
+    assert_eq!(MoleUpdate::parse(&header).unwrap(), update);
     assert_eq!(
-        SpendProof::parse("proof=\"AQID\"; close_context=\"BAU\"").unwrap(),
-        proof
+        MoleUpdate::parse("receipt=\"AQID\"; refund_context=\"BAU\"").unwrap(),
+        update
+    );
+    assert_eq!(
+        MoleUpdate::parse("receipt=:AQID:; refund_context=:BAU=:").unwrap(),
+        update
     );
     for bad in [
         "",
-        "proof=\"\"",
-        "proof=\"AA\", PROOF=\"AA\"",
-        "proof=\"AB\"",
-        "close_context=\"AA\"",
+        "receipt=:AQID:",
+        "refund_context=:BAU=:",
+        "receipt=::, refund_context=:BAU=:",
+        "receipt=:AQID:, refund_context=::",
+        "receipt=:AQID:, refund_context=:BAU=:, receipt=:AQID:",
+        "receipt=AQID, refund_context=:BAU=:",
     ] {
         assert!(
-            matches!(SpendProof::parse(bad), Err(Error::Malformed)),
+            matches!(MoleUpdate::parse(bad), Err(Error::Malformed)),
             "{bad}"
         );
     }
@@ -393,9 +497,12 @@ fn content_type_parameters() {
     for expected in [
         ENDORSEMENT_REQUEST,
         ENDORSEMENT_RESPONSE,
-        CREDENTIAL_REQUEST,
-        CREDENTIAL_RESPONSE,
-        CREDENTIAL_UPDATE,
+        ISSUANCE_REQUEST,
+        ISSUANCE_RESPONSE,
+        PRESENTATION_AND_UPDATE,
+        RECEIPT_AND_UPDATE,
+        FINALIZE,
+        UPDATE,
         MODERATOR_CONFIGURATION,
     ] {
         check_content_type(expected, expected).unwrap();
@@ -421,10 +528,7 @@ fn content_type_parameters() {
         Err(Error::Malformed)
     ));
     assert!(matches!(
-        check_content_type(
-            "application/mole-credential-update; type=7014",
-            CREDENTIAL_UPDATE
-        ),
+        check_content_type("application/mole-issuance-response", UPDATE),
         Err(Error::Mismatch)
     ));
 }

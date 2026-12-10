@@ -47,7 +47,7 @@ pub enum Pending {
         #[serde(with = "b64")]
         request: Vec<u8>,
     },
-    /// Endorsement presented (or no-endorsement); awaiting 1-RTT issuance response.
+    /// Endorsement presented (or no-endorsement); awaiting `/issue` response.
     Issuance {
         credential: String,
         moderator: String,
@@ -65,7 +65,7 @@ pub enum Pending {
         #[serde(with = "b64")]
         presentation: Vec<u8>,
         #[serde(with = "b64_opt", default)]
-        spend_proof: Option<Vec<u8>>,
+        spend_receipt: Option<Vec<u8>>,
         request: Box<SavedRequest>,
     },
 }

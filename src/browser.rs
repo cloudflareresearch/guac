@@ -1,8 +1,9 @@
 //! Browser client bindings. Secret storage and HTTP remain the host's responsibility.
 //!
 //! Protocol messages travel in HTTP request/response bodies with the media types
-//! returned by `endorsementRequestType()` and `credentialRequestType()`; spend
-//! challenges arrive in `Mole-Spend-Challenge`.
+//! returned by `endorsementRequestType()`, `issuanceRequestType()`,
+//! `presentationRequestType()`, and `finalizeRequestType()`; spend challenges
+//! arrive in `Mole-Spend-Challenge`.
 //!
 //! Errors are `Error` objects whose `code` is an `ErrorCode`.
 //!
@@ -106,10 +107,22 @@ pub fn endorsement_request_type() -> String {
     http::ENDORSEMENT_REQUEST.into()
 }
 
-/// `Content-Type` of credential issuance requests.
-#[wasm_bindgen(js_name = credentialRequestType)]
-pub fn credential_request_type() -> String {
-    http::CREDENTIAL_REQUEST.into()
+/// `Content-Type` of Moderator `/issue` requests.
+#[wasm_bindgen(js_name = issuanceRequestType)]
+pub fn issuance_request_type() -> String {
+    http::ISSUANCE_REQUEST.into()
+}
+
+/// `Content-Type` of Moderator `/present` requests.
+#[wasm_bindgen(js_name = presentationRequestType)]
+pub fn presentation_request_type() -> String {
+    http::PRESENTATION_AND_UPDATE.into()
+}
+
+/// `Content-Type` of Moderator `/finalize` requests.
+#[wasm_bindgen(js_name = finalizeRequestType)]
+pub fn finalize_request_type() -> String {
+    http::FINALIZE.into()
 }
 
 #[wasm_bindgen]
@@ -210,9 +223,13 @@ impl ModeratorConfig {
 
     /// Starts credential issuance for a Moderator whose policy is `NotRequired`.
     #[wasm_bindgen(js_name = requestCredential)]
-    pub fn request_credential(&self) -> Result<PendingIssuance, JsValue> {
+    pub fn request_credential(
+        &self,
+        redemption_challenge: &[u8],
+    ) -> Result<PendingIssuance, JsValue> {
         with_scrub(|| {
-            let (request, pending) = self.0.request_credential()?;
+            let challenge = protocol::RedemptionChallenge::from_bytes(redemption_challenge)?;
+            let (request, pending) = self.0.request_credential(&challenge)?;
             Ok(PendingIssuance {
                 config: self.0.clone(),
                 request,
@@ -308,11 +325,19 @@ impl Endorsement {
             .remaining_presentations(&configuration.0))
     }
 
-    /// Presents this endorsement to `configuration`. Advances its show counter
-    /// only on success and keeps the endorsement usable for remaining shows.
-    pub fn present(&mut self, configuration: &ModeratorConfig) -> Result<PendingIssuance, JsValue> {
+    /// Presents this endorsement to `configuration` against `redemption_challenge`.
+    /// Advances its show counter only on success and keeps the endorsement usable
+    /// for remaining shows.
+    pub fn present(
+        &mut self,
+        configuration: &ModeratorConfig,
+        redemption_challenge: &[u8],
+    ) -> Result<PendingIssuance, JsValue> {
         with_scrub(|| {
-            let (request, pending) = self.endorsement_mut()?.present(&configuration.0)?;
+            let challenge = protocol::RedemptionChallenge::from_bytes(redemption_challenge)?;
+            let (request, pending) = self
+                .endorsement_mut()?
+                .present(&configuration.0, &challenge)?;
             Ok(PendingIssuance {
                 config: configuration.0.clone(),
                 request,
@@ -354,17 +379,27 @@ pub struct PendingIssuance {
 
 #[wasm_bindgen]
 impl PendingIssuance {
-    /// The request body; send it with `credentialRequestType()`.
+    /// Binary `CredentialRequest` bytes (used with `fromStorageBytes`).
     #[wasm_bindgen(getter)]
     pub fn request(&self) -> Vec<u8> {
         self.request.to_bytes()
+    }
+
+    /// JSON `/issue` request body; send it with `issuanceRequestType()`.
+    #[wasm_bindgen(getter, js_name = requestJson)]
+    pub fn request_json(&self) -> String {
+        format!(
+            "{{\"redemption\":\"{}\",\"issuance_request\":\"{}\"}}",
+            http::encode_base64url(self.request.redemption()),
+            http::encode_base64url(self.request.issuance()),
+        )
     }
 
     /// A wrong `Content-Type` or malformed body retains this pending state; an
     /// invalid cryptographic response consumes it.
     pub fn finalize(&mut self, response: &[u8], content_type: &str) -> Result<Credential, JsValue> {
         with_scrub(|| {
-            http::check_content_type(content_type, http::CREDENTIAL_RESPONSE)?;
+            http::check_content_type(content_type, http::ISSUANCE_RESPONSE)?;
             let response = protocol::CredentialResponse::from_bytes(response)?;
             let bytes = self.pending.take().ok_or_else(|| consumed("issuance"))?;
             let pending = crate::PendingIssuance::from_storage_bytes(&bytes, &self.config)?;
@@ -571,7 +606,7 @@ impl PendingPresentation {
                 ));
             };
             if let Some(ct) = content_type.as_deref() {
-                http::check_content_type(ct, http::CREDENTIAL_UPDATE)?;
+                http::check_content_type(ct, http::UPDATE)?;
             }
             let update = protocol::CredentialUpdate::from_bytes(&bytes)?;
             let storage = self

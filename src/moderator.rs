@@ -1,7 +1,7 @@
 use std::{fmt, sync::Arc};
 
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -9,7 +9,8 @@ use crate::{
     client::{read_secret, secret_envelope},
     protocol::{
         CredentialChallenge, CredentialNullifier, CredentialPresentation, CredentialRequest,
-        CredentialResponse, CredentialUpdate, EndorsementNullifier, Reader, RecoveryHandle, digest,
+        CredentialResponse, CredentialUpdate, EndorsementNullifier, Reader, RecoveryHandle,
+        RedemptionChallenge, digest, put_vector,
     },
     storage::{IssuanceRecord, PresentationRecord, Redeemed, Settlement, Spent, Store},
 };
@@ -410,6 +411,8 @@ pub struct Moderator {
     verifier: Verifier,
     /// Also accepted for redemption during an Anchor epoch rotation.
     previous: Option<AnchorSet>,
+    /// Cached digest of `config` + `previous` for `redemption_challenge`.
+    policy_digest: [u8; 32],
 }
 
 impl fmt::Debug for Moderator {
@@ -466,12 +469,14 @@ impl Moderator {
             return Err(Error::Mismatch);
         }
         let challenge_key = Zeroizing::new(mac(seed, &[b"guac challenge key v2"]));
+        let policy_digest = compute_policy_digest(&configuration, None);
         let verifier = Verifier::from_secret(&challenge_key, configuration);
         Ok(Self {
             seed: Zeroizing::new(*seed),
             key,
             verifier,
             previous: None,
+            policy_digest,
         })
     }
 
@@ -481,11 +486,37 @@ impl Moderator {
         match &self.verifier.config.endorsements {
             EndorsementPolicy::Required(current) if current.epoch != set.epoch => {
                 self.previous = Some(set);
+                self.policy_digest =
+                    compute_policy_digest(self.verifier.configuration(), self.previous.as_ref());
                 Ok(self)
             }
             _ => Err(Error::Configuration(
                 "previous Anchor set needs a required set with another epoch",
             )),
+        }
+    }
+
+    /// Builds a fresh window-scoped `RedemptionChallenge` for 2-RTT `/issue`.
+    pub fn redemption_challenge(&self, now: u64) -> RedemptionChallenge {
+        self.redemption_challenge_for(now / CHALLENGE_WINDOW_SECONDS)
+    }
+
+    fn redemption_challenge_for(&self, window: u64) -> RedemptionChallenge {
+        let config = self.configuration();
+        let endorsement_type = config.endorsements.protocol_type();
+        let redemption_context = mac(
+            &*self.verifier.challenge_key,
+            &[
+                b"redeem v3",
+                config.origin.as_bytes(),
+                &endorsement_type.to_be_bytes(),
+                &self.policy_digest,
+                &window.to_be_bytes(),
+            ],
+        );
+        RedemptionChallenge {
+            endorsement_type,
+            redemption_context,
         }
     }
 
@@ -544,12 +575,20 @@ impl Moderator {
                 .ok_or(Error::Configuration("invalid presentation limit"))?;
                 vole_mole::ihat::parse_unverified_redeem_request(&redeem_cfg, redeem_bytes)
                     .ok_or(Error::Malformed)?;
-                let nf = vole_mole::ihat::finalize_redeem(
-                    &redeem_cfg,
-                    redeem_bytes,
-                    &request.issuance_digest(),
-                )
-                .ok_or_else(|| Error::Endorsement("invalid endorsement presentation".into()))?;
+                let window = now / CHALLENGE_WINDOW_SECONDS;
+                let verify_for = |w: u64| {
+                    let challenge = self.redemption_challenge_for(w);
+                    vole_mole::ihat::finalize_redeem(
+                        &redeem_cfg,
+                        redeem_bytes,
+                        &request.challenge_digest(&challenge),
+                    )
+                    .ok_or_else(|| Error::Endorsement("invalid endorsement presentation".into()))
+                };
+                let nf = match verify_for(window) {
+                    Err(Error::Endorsement(_)) if window > 0 => verify_for(window - 1)?,
+                    result => result?,
+                };
                 Some((nf, set.epoch.clone()))
             }
         };
@@ -823,6 +862,27 @@ impl Moderator {
     }
 }
 
+fn compute_policy_digest(config: &ModeratorConfig, previous: Option<&AnchorSet>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut header = Vec::new();
+    put_vector(&mut header, &config.context);
+    header.extend_from_slice(&config.endorsements.protocol_type().to_be_bytes());
+    hasher.update(&header);
+    if let EndorsementPolicy::Required(current) = &config.endorsements {
+        for set in std::iter::once(current).chain(previous) {
+            let mut set_hdr = Vec::new();
+            put_vector(&mut set_hdr, &set.epoch);
+            set_hdr.extend_from_slice(&set.presentation_limit.get().to_be_bytes());
+            set_hdr.extend_from_slice(&(set.keys.len() as u32).to_be_bytes());
+            hasher.update(&set_hdr);
+            for key in set.keys.iter() {
+                hasher.update(digest(key.as_bytes()));
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
 fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
         unreachable!("HMAC accepts any key length")
@@ -904,7 +964,12 @@ mod tests {
         );
 
         // Show 0 at Moderator A + idempotent issuance retry.
-        let (creq0, pending_c0) = endorsement.present(mod_a.configuration()).unwrap();
+        let ch_a = mod_a.redemption_challenge(1000);
+        assert_eq!(
+            RedemptionChallenge::from_bytes(&ch_a.to_bytes()).unwrap(),
+            ch_a
+        );
+        let (creq0, pending_c0) = endorsement.present(mod_a.configuration(), &ch_a).unwrap();
         assert!(pending_c0.binds(&creq0));
         let wire = CredentialRequest::from_bytes(&creq0.to_bytes()).unwrap();
         assert_eq!(wire, creq0);
@@ -935,9 +1000,17 @@ mod tests {
             1
         );
 
-        // Show 1 at Moderator A succeeds; show 2 is rejected locally with Replay.
-        let (creq1, pending_c1) = endorsement.present(mod_a.configuration()).unwrap();
-        let out1 = mod_a.issue(&store_a, &creq1, 50, 1000).unwrap();
+        // Show 1 at Moderator A succeeds in the next window (window - 1 retry);
+        // show 2 is rejected locally with Replay.
+        let (creq1, pending_c1) = endorsement.present(mod_a.configuration(), &ch_a).unwrap();
+        // Two windows later is rejected as stale (Endorsement error).
+        assert!(matches!(
+            mod_a.prepare_issuance(&creq1, 50, 1000 + 2 * CHALLENGE_WINDOW_SECONDS),
+            Err(Error::Endorsement(_))
+        ));
+        let out1 = mod_a
+            .issue(&store_a, &creq1, 50, 1000 + CHALLENGE_WINDOW_SECONDS)
+            .unwrap();
         assert!(matches!(out1, IssuanceOutcome::Issued(_)));
         let _cred1 = pending_c1.finalize(out1.response()).unwrap();
         assert_eq!(
@@ -945,7 +1018,7 @@ mod tests {
             0
         );
         assert!(matches!(
-            endorsement.present(mod_a.configuration()),
+            endorsement.present(mod_a.configuration(), &ch_a),
             Err(Error::Replay)
         ));
 
@@ -954,7 +1027,8 @@ mod tests {
             endorsement.remaining_presentations(mod_b.configuration()),
             2
         );
-        let (creq_b, pending_b) = endorsement.present(mod_b.configuration()).unwrap();
+        let ch_b = mod_b.redemption_challenge(1000);
+        let (creq_b, pending_b) = endorsement.present(mod_b.configuration(), &ch_b).unwrap();
         let issuance_b = mod_b.prepare_issuance(&creq_b, 25, 1000).unwrap();
         let nf_b = issuance_b.replay_id().unwrap();
         let rec_b = issuance_b.record().unwrap();
@@ -976,7 +1050,8 @@ mod tests {
         let store = MemoryStore::default();
 
         // Issue credential with 100 credits.
-        let (req, pending) = moderator.configuration().request_credential().unwrap();
+        let rch = moderator.redemption_challenge(100);
+        let (req, pending) = moderator.configuration().request_credential(&rch).unwrap();
         let resp = moderator.issue(&store, &req, 100, 100).unwrap();
         let cred = pending.finalize(resp.response()).unwrap();
 
@@ -1079,7 +1154,8 @@ mod tests {
         let store = MemoryStore::default();
 
         // Issue credential near u64::MAX.
-        let (req, pending) = moderator.configuration().request_credential().unwrap();
+        let rch = moderator.redemption_challenge(100);
+        let (req, pending) = moderator.configuration().request_credential(&rch).unwrap();
         let resp = moderator.issue(&store, &req, u64::MAX - 5, 100).unwrap();
         let cred = pending.finalize(resp.response()).unwrap();
 

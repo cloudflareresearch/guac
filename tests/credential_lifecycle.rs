@@ -95,8 +95,17 @@ proptest! {
         prop_assert_eq!(endorsement.remaining_presentations(f.mod_a.configuration()), 2);
         prop_assert_eq!(endorsement.remaining_presentations(f.mod_b.configuration()), 2);
 
+        // Wrong endorsement_type challenge is rejected without advancing show count.
+        let wrong_ch = f.mod_unendorsed.redemption_challenge(now);
+        prop_assert!(matches!(
+            endorsement.present(f.mod_a.configuration(), &wrong_ch),
+            Err(Error::Mismatch)
+        ));
+        prop_assert_eq!(endorsement.remaining_presentations(f.mod_a.configuration()), 2);
+
         // Show 0 at Moderator A + idempotent retry.
-        let (req0, pend0) = endorsement.present(f.mod_a.configuration()).unwrap();
+        let ch_a = f.mod_a.redemption_challenge(now);
+        let (req0, pend0) = endorsement.present(f.mod_a.configuration(), &ch_a).unwrap();
         let out0 = f.mod_a.issue(&store_a, &req0, initial_a0, now).unwrap();
         prop_assert!(matches!(out0, IssuanceOutcome::Issued(_)));
         let retry0 = f.mod_a.issue(&store_a, &req0, initial_a0, now + 10).unwrap();
@@ -112,19 +121,25 @@ proptest! {
         ).unwrap();
         prop_assert_eq!(endorsement.remaining_presentations(f.mod_a.configuration()), 1);
 
-        // Show 1 at Moderator A succeeds; show 2 is rejected locally with Error::Replay.
-        let (req1, pend1) = endorsement.present(f.mod_a.configuration()).unwrap();
-        let out1 = f.mod_a.issue(&store_a, &req1, initial_a1, now).unwrap();
+        // Show 1 at Moderator A: rejected 2 windows later (stale), accepted in next window (window - 1);
+        // show 2 is rejected locally with Error::Replay.
+        let (req1, pend1) = endorsement.present(f.mod_a.configuration(), &ch_a).unwrap();
+        prop_assert!(matches!(
+            f.mod_a.prepare_issuance(&req1, initial_a1, now + 60),
+            Err(Error::Endorsement(_))
+        ));
+        let out1 = f.mod_a.issue(&store_a, &req1, initial_a1, now + 30).unwrap();
         prop_assert!(matches!(out1, IssuanceOutcome::Issued(_)));
         prop_assert_eq!(pend1.finalize(out1.response()).unwrap().balance(), initial_a1);
         prop_assert_eq!(endorsement.remaining_presentations(f.mod_a.configuration()), 0);
         prop_assert!(matches!(
-            endorsement.present(f.mod_a.configuration()),
+            endorsement.present(f.mod_a.configuration(), &ch_a),
             Err(Error::Replay)
         ));
 
         // Same endorsement works at Moderator B (late-binding) with unlinkable nullifier.
-        let (req_b, pend_b) = endorsement.present(f.mod_b.configuration()).unwrap();
+        let ch_b = f.mod_b.redemption_challenge(now);
+        let (req_b, pend_b) = endorsement.present(f.mod_b.configuration(), &ch_b).unwrap();
         let prep_b = f.mod_b.prepare_issuance(&req_b, initial_b0, now).unwrap();
         let nf_b = prep_b.replay_id().unwrap();
         prop_assert!(store_a.redemption(&nf_b).unwrap().is_none());
@@ -149,7 +164,8 @@ proptest! {
         let retention = config.result_retention_seconds();
         let store = MemoryStore::default();
 
-        let (req, pending) = config.request_credential().unwrap();
+        let rch = moderator.redemption_challenge(now);
+        let (req, pending) = config.request_credential(&rch).unwrap();
         let out = moderator.issue(&store, &req, initial, now).unwrap();
         let resp = CredentialResponse::from_bytes(&out.response().to_bytes()).unwrap();
         let mut credential = pending.finalize(&resp).unwrap();

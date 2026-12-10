@@ -10,7 +10,8 @@ use guac::{
     http::SpendChallenge,
     protocol::{
         CredentialChallenge, CredentialPresentation, CredentialRequest, CredentialResponse,
-        CredentialUpdate, EndorsementRequest, EndorsementResponse, RecoveryHandle,
+        CredentialUpdate, EndorsementRequest, EndorsementResponse, NO_ENDORSEMENT, RecoveryHandle,
+        RedemptionChallenge, VOLE_IHAT,
     },
     storage::{IssuanceRecord, MemoryStore, PresentationRecord, Redeemed, Spent, Store},
     vole_mole,
@@ -118,6 +119,10 @@ fn moderator_seed_restores_key_and_verifier_challenges() {
         original.configuration().clone(),
     );
     assert_eq!(
+        restored.redemption_challenge(100),
+        original.redemption_challenge(100)
+    );
+    assert_eq!(
         restored.challenge(2, 1, OPERATION, 100).unwrap(),
         original.challenge(2, 1, OPERATION, 100).unwrap()
     );
@@ -202,6 +207,15 @@ fn checked_in_transcripts_verify_and_finalize() {
         assert_eq!(raw_token.to_bytes().as_slice(), bytes(&case.credential_raw));
         assert_eq!(raw_token.balance(), Some(8));
 
+        // RedemptionChallenge wire roundtrip and Moderator derivation check.
+        let redemption_challenge =
+            RedemptionChallenge::from_bytes(&bytes(&case.redemption_challenge)).unwrap();
+        assert_eq!(
+            redemption_challenge.to_bytes(),
+            bytes(&case.redemption_challenge)
+        );
+        assert_eq!(redemption_challenge, moderator.redemption_challenge(100));
+
         // Issuance wire roundtrip and idempotent Moderator::issue recovery.
         let request = issuance(&case);
         assert_eq!(request.to_bytes(), bytes(&case.issuance_request));
@@ -244,7 +258,7 @@ fn checked_in_transcripts_verify_and_finalize() {
                 .iter()
                 .find_map(|cfg| Endorsement::from_storage_bytes(&bytes(initial_hex), cfg).ok())
                 .unwrap();
-            let (other_req, _) = endorsement.present(config).unwrap();
+            let (other_req, _) = endorsement.present(config, &redemption_challenge).unwrap();
             assert_ne!(other_req.to_bytes(), request.to_bytes());
             assert!(matches!(
                 moderator.issue(&store, &other_req, 8, 105),
@@ -520,6 +534,54 @@ fn recovery_handle_is_lookup_only() {
 }
 
 #[test]
+fn redemption_challenges_cover_one_to_two_windows_and_reject_wrong_type() {
+    let case = &corpus().cases[0];
+    let (moderator, store) = setup(case);
+    let request = issuance(case);
+
+    // Captured at 100 in window 3; accepted in windows 3 and 4 (90..=149).
+    assert!(moderator.prepare_issuance(&request, 8, 90).is_ok());
+    assert!(moderator.prepare_issuance(&request, 8, 149).is_ok());
+    assert!(matches!(
+        moderator.prepare_issuance(&request, 8, 150),
+        Err(Error::Endorsement(_))
+    ));
+    assert!(matches!(
+        moderator.prepare_issuance(&request, 8, 89),
+        Err(Error::Endorsement(_))
+    ));
+    assert!(matches!(
+        moderator.issue(&store, &request, 8, 150),
+        Err(Error::Endorsement(_))
+    ));
+    assert!(matches!(
+        moderator.issue(&store, &request, 8, 149),
+        Ok(IssuanceOutcome::Issued(_))
+    ));
+
+    // Wrong endorsement_type in RedemptionChallenge is rejected with Error::Mismatch.
+    let anchors = anchor_configs(case);
+    let endorsement_hex = case.endorsement_storage_initial.as_ref().unwrap();
+    let mut endorsement =
+        Endorsement::from_storage_bytes(&bytes(endorsement_hex), &anchors[0]).unwrap();
+    let wrong_for_ihat = RedemptionChallenge::from_parts(NO_ENDORSEMENT, &[0; 32]).unwrap();
+    assert!(matches!(
+        endorsement.present(moderator.configuration(), &wrong_for_ihat),
+        Err(Error::Mismatch)
+    ));
+
+    let unendorsed = &corpus().cases[2];
+    let (unendorsed_mod, _) = setup(unendorsed);
+    let wrong_for_none = RedemptionChallenge::from_parts(VOLE_IHAT, &[0; 32]).unwrap();
+    assert!(matches!(
+        unendorsed_mod
+            .configuration()
+            .request_credential(&wrong_for_none),
+        Err(Error::Mismatch)
+    ));
+}
+
+#[test]
 fn request_bound_challenges_cover_one_to_two_windows() {
     let case = &corpus().cases[2];
     let (moderator, _) = setup(case);
@@ -698,7 +760,8 @@ fn redemption_binds_the_ordered_anchor_set() {
         60,
     )
     .unwrap();
-    let (request, _) = endorsement.present(&reversed).unwrap();
+    let challenge = moderator.redemption_challenge(100);
+    let (request, _) = endorsement.present(&reversed, &challenge).unwrap();
     assert!(matches!(
         moderator.issue(&store, &request, 8, 100),
         Err(Error::Endorsement(_))

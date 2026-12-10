@@ -12,8 +12,9 @@ Experimental. Downstream users pin this crate by Git revision.
   stateless `Anchor::issue`, late-bound multishow `Endorsement::present`,
   2-stage public `Verifier` / `VerifiedPresentation`, `Moderator::refund`, and
   delayed `hold` / `finalize_held`), `storage.rs` Moderator `Store` (24-byte
-  nullifiers; no `GrantStore`) and local secret-state envelopes, `http.rs` v2
-  HTTP carriage (`Mole-Spend-Challenge`, `Mole-Spend-Proof`, typed media types),
+  nullifiers; no `GrantStore`) and local secret-state envelopes, `http.rs`
+  HTTP carriage (`Mole-Spend-Challenge`, `Mole-Spend-Receipt`, `Mole-Update`,
+  typed media types),
   `browser.rs` wasm-bindgen API (`browser` feature).
 - `cli/`: `guac-cli` (binary `guac`). `cli/tests/flow.rs` drives real curl
   against an in-process Anchor and Moderator.
@@ -54,7 +55,9 @@ separately because they need regenerated vectors.
 - Errors are typed (`thiserror`). Callers must be able to tell malformed,
   invalid, expired, replayed and consumed apart; never collapse them into a
   string. Exception: `Verifier` recomputes presentation challenges from the
-  time window, so a stale challenge surfaces as `Error::Credential`.
+  time window, so a stale challenge surfaces as `Error::Credential`, and
+  `Moderator` recomputes `RedemptionChallenge` from the time window, so a
+  stale redemption challenge surfaces as `Error::Endorsement`.
 - Fail closed: any parse, verification or storage failure rejects. A
   `Recovered` presentation never authorizes the protected operation.
 - Credentials and pending states are single-use: not `Clone`, consumed by

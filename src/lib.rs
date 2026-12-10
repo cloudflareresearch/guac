@@ -27,4 +27,4 @@ pub use moderator::{
     Acceptance, Issuance, IssuanceOutcome, Moderator, PresentationOutcome, UpdatePolicy,
     VerifiedPresentation, Verifier,
 };
-pub use protocol::{CredentialNullifier, EndorsementNullifier};
+pub use protocol::{CredentialNullifier, EndorsementNullifier, RedemptionChallenge};

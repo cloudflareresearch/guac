@@ -31,8 +31,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endorsement_resp = anchor.issue(&endorsement_req)?;
     let mut endorsement = pending_endorsement.finalize(&endorsement_resp)?;
 
-    // Late-bound endorsement presentation + VOLE-ACT credential issuance.
-    let (cred_req, pending_issuance) = endorsement.present(moderator.configuration())?;
+    // 2-RTT credential issuance:
+    //   Client -- POST /issue (empty)           --> Moderator
+    //   Client <-- 200 RedemptionChallenge      --- Moderator
+    //   Client -- POST /issue CredentialRequest --> Moderator
+    //   Client <-- 200 CredentialResponse       --- Moderator
+    let redemption_challenge = moderator.redemption_challenge(0);
+    let (cred_req, pending_issuance) =
+        endorsement.present(moderator.configuration(), &redemption_challenge)?;
     let issuance_outcome = moderator.issue(&store, &cred_req, 8, 0)?;
     assert!(matches!(issuance_outcome, IssuanceOutcome::Issued(_)));
     let credential = pending_issuance.finalize(issuance_outcome.response())?;

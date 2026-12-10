@@ -1,9 +1,9 @@
 #![no_main]
 
 use guac::http::{
-    CREDENTIAL_REQUEST, CREDENTIAL_RESPONSE, CREDENTIAL_UPDATE, ENDORSEMENT_REQUEST,
-    ENDORSEMENT_RESPONSE, MODERATOR_CONFIGURATION, SpendChallenge, SpendProof, check_content_type,
-    decode_base64url, encode_base64url,
+    ENDORSEMENT_REQUEST, ENDORSEMENT_RESPONSE, FINALIZE, ISSUANCE_REQUEST, ISSUANCE_RESPONSE,
+    MODERATOR_CONFIGURATION, MoleUpdate, PRESENTATION_AND_UPDATE, RECEIPT_AND_UPDATE,
+    SpendChallenge, SpendReceipt, UPDATE, check_content_type, decode_base64url, encode_base64url,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -19,9 +19,14 @@ fuzz_target!(|bytes: &[u8]| {
         assert_eq!(SpendChallenge::parse(&printed, None).ok(), Some(challenge));
     }
 
-    if let Ok(proof) = SpendProof::parse(field) {
-        let printed = proof.to_string();
-        assert_eq!(SpendProof::parse(&printed).ok(), Some(proof));
+    if let Ok(receipt) = SpendReceipt::parse(field) {
+        let printed = receipt.to_string();
+        assert_eq!(SpendReceipt::parse(&printed).ok(), Some(receipt));
+    }
+
+    if let Ok(update) = MoleUpdate::parse(field) {
+        let printed = update.to_string();
+        assert_eq!(MoleUpdate::parse(&printed).ok(), Some(update));
     }
 
     if let Ok(decoded) = decode_base64url(field) {
@@ -31,9 +36,12 @@ fuzz_target!(|bytes: &[u8]| {
     for expected in [
         ENDORSEMENT_REQUEST,
         ENDORSEMENT_RESPONSE,
-        CREDENTIAL_REQUEST,
-        CREDENTIAL_RESPONSE,
-        CREDENTIAL_UPDATE,
+        ISSUANCE_REQUEST,
+        ISSUANCE_RESPONSE,
+        PRESENTATION_AND_UPDATE,
+        RECEIPT_AND_UPDATE,
+        FINALIZE,
+        UPDATE,
         MODERATOR_CONFIGURATION,
     ] {
         let _ = check_content_type(field, expected);

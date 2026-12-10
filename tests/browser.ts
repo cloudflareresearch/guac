@@ -20,6 +20,7 @@ const Case = z.object({
   endpoint: z.string(),
   credential_context: hex,
   retention_seconds: z.string().regex(/^\d+$/),
+  redemption_challenge: hex,
   issuance_request: hex,
   issuance_state_raw: hex,
   issuance_state: hex,
@@ -39,11 +40,13 @@ const corpus = z.object({ cases: z.array(Case) })
 const b64 = (hex: string): string => Uint8Array.fromHex(hex).toBase64({ alphabet: 'base64url', omitPadding: true });
 
 const endorsementResponseType = 'application/mole-endorsement-response; type=7014';
-const credentialResponseType = 'application/mole-credential-response; type=7015';
-const credentialUpdateType = 'application/mole-credential-update; type=7015';
+const issuanceResponseType = 'application/mole-issuance-response';
+const credentialUpdateType = 'application/mole-update';
 
 assert.equal(guac.endorsementRequestType(), 'application/mole-endorsement-request; type=7014');
-assert.equal(guac.credentialRequestType(), 'application/mole-credential-request; type=7015');
+assert.equal(guac.issuanceRequestType(), 'application/json');
+assert.equal(guac.presentationRequestType(), 'application/mole-presentation-and-update');
+assert.equal(guac.finalizeRequestType(), 'application/mole-finalize');
 
 // Native transcripts own crypto combinations; Wasm owns JS value/ownership mapping.
 const cases = [
@@ -92,12 +95,15 @@ for (const test of cases) {
     config,
   );
   assert.equal(issuance.request.toHex(), test.issuance_request);
+  const parsedRequestJson = JSON.parse(issuance.requestJson) as { redemption: string; issuance_request: string };
+  assert.equal(typeof parsedRequestJson.redemption, 'string');
+  assert.ok(parsedRequestJson.issuance_request.length > 0);
   assert.throws(
     () => issuance.finalize(Uint8Array.fromHex(test.issuance_response), 'text/plain'),
     { code: 'mismatch' },
   );
   assert.equal(issuance.toStorageBytes().toHex(), test.issuance_state);
-  const credential = issuance.finalize(Uint8Array.fromHex(test.issuance_response), credentialResponseType);
+  const credential = issuance.finalize(Uint8Array.fromHex(test.issuance_response), issuanceResponseType);
   assert.throws(() => issuance.toStorageBytes(), { code: 'consumed' });
   issuance.free();
   assert.equal(credential.toStorageBytes().toHex(), test.credential_storage);
@@ -113,7 +119,7 @@ for (const test of cases) {
   );
   assert.throws(
     () => credential.present(
-      test.spend_challenge_header.replace('max-top-up=1', `max-top-up=${(1n << 64n) - 1n}`),
+      test.spend_challenge_header.replace('max_top_up=1', `max_top_up=${(1n << 64n) - 1n}`),
     ),
     { code: 'amount' },
   );
@@ -233,8 +239,9 @@ for (const test of cases) {
     anchorConfig.free();
 
     // Multishow & late-binding across Moderators
+    const redemptionChallenge = Uint8Array.fromHex(test.redemption_challenge);
     assert.equal(endorsement.remainingPresentations(config), 2);
-    const firstPresentation = endorsement.present(config);
+    const firstPresentation = endorsement.present(config, redemptionChallenge);
     assert.equal(endorsement.remainingPresentations(config), 1);
     assert.equal(endorsement.toStorageBytes().toHex(), endorsementAfterPresent);
     const retry = guac.PendingIssuance.fromStorageBytes(
@@ -254,11 +261,11 @@ for (const test of cases) {
     retry.free();
     firstPresentation.free();
 
-    const secondPresentation = endorsement.present(config);
+    const secondPresentation = endorsement.present(config, redemptionChallenge);
     assert.equal(endorsement.remainingPresentations(config), 0);
     secondPresentation.free();
 
-    assert.throws(() => endorsement.present(config), { code: 'replay' });
+    assert.throws(() => endorsement.present(config, redemptionChallenge), { code: 'replay' });
 
     const secondConfig = guac.ModeratorConfig.withEndorsements(
       'https://second-moderator.example/',
@@ -273,7 +280,7 @@ for (const test of cases) {
     secondConfig.free();
     endorsement.free();
   } else {
-    const request = config.requestCredential();
+    const request = config.requestCredential(Uint8Array.fromHex(test.redemption_challenge));
     const retry = guac.PendingIssuance.fromStorageBytes(request.toStorageBytes(), request.request, config);
     assert.equal(retry.request.toHex(), request.request.toHex());
     assert.throws(

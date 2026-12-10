@@ -1,12 +1,15 @@
-//! HTTP carriage for MOLE v2 (`Mole-Spend-Challenge`, `Mole-Spend-Proof`, and
-//! body media types).
+//! HTTP carriage for MOLE (`Mole-Spend-Challenge`, `Mole-Spend-Receipt`,
+//! `Mole-Update`, and body media types).
 //!
-//! Header values are produced with `Display`.
+//! Header values are produced with `Display` using RFC 9651 byte sequences
+//! (`:base64:`). Parsers also accept canonical quoted unpadded base64url.
 
 use std::{collections::HashSet, fmt};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use http_auth::parser::ChallengeParser;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use url::Url;
 
 use crate::{
@@ -14,20 +17,28 @@ use crate::{
     protocol::{CredentialChallenge, MAX_MESSAGE_BYTES},
 };
 
+/// Well-known path for Moderator configuration discovery.
+pub const WELL_KNOWN_MODERATOR_CONFIGURATION: &str = "/.well-known/mole-moderator-configuration";
+/// `Content-Type` of Moderator configuration documents.
+pub const MODERATOR_CONFIGURATION: &str = "application/mole-moderator-configuration+json";
 /// `Content-Type` of VOLE-IHAT (0x7014) endorsement requests.
 pub const ENDORSEMENT_REQUEST: &str = "application/mole-endorsement-request; type=7014";
 /// `Content-Type` of VOLE-IHAT (0x7014) endorsement responses.
 pub const ENDORSEMENT_RESPONSE: &str = "application/mole-endorsement-response; type=7014";
-/// `Content-Type` of VOLE-ACT (0x7015) credential issuance requests.
-pub const CREDENTIAL_REQUEST: &str = "application/mole-credential-request; type=7015";
-/// `Content-Type` of VOLE-ACT (0x7015) credential issuance responses.
-pub const CREDENTIAL_RESPONSE: &str = "application/mole-credential-response; type=7015";
-/// `Content-Type` of VOLE-ACT (0x7015) credential updates.
-pub const CREDENTIAL_UPDATE: &str = "application/mole-credential-update; type=7015";
-/// `Content-Type` of Moderator configuration documents.
-pub const MODERATOR_CONFIGURATION: &str = "application/mole-moderator-configuration+json";
+/// `Content-Type` of Moderator `/issue` requests.
+pub const ISSUANCE_REQUEST: &str = "application/json";
+/// `Content-Type` of Moderator `/issue` responses.
+pub const ISSUANCE_RESPONSE: &str = "application/mole-issuance-response";
+/// `Content-Type` of Moderator `/present` requests.
+pub const PRESENTATION_AND_UPDATE: &str = "application/mole-presentation-and-update";
+/// `Content-Type` of Moderator `/present` responses.
+pub const RECEIPT_AND_UPDATE: &str = "application/mole-receipt-and-update";
+/// `Content-Type` of Moderator `/finalize` requests.
+pub const FINALIZE: &str = "application/mole-finalize";
+/// `Content-Type` of Moderator `/finalize` update responses.
+pub const UPDATE: &str = "application/mole-update";
 
-/// Base64url grows payloads by a third; quoting and names add little.
+/// Base64 grows payloads by a third; quoting and names add little.
 const MAX_FIELD_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
 
 /// Canonical unpadded base64url encoding.
@@ -45,6 +56,104 @@ pub fn decode_base64url(value: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::Malformed);
     }
     Ok(bytes)
+}
+
+fn encode_sf_binary(bytes: &[u8]) -> String {
+    format!(":{}:", STANDARD.encode(bytes))
+}
+
+fn decode_sf_binary_inner(inner: &str) -> Result<Vec<u8>, Error> {
+    let bytes = STANDARD.decode(inner).map_err(|_| Error::Malformed)?;
+    if STANDARD.encode(&bytes) != inner {
+        return Err(Error::Malformed);
+    }
+    Ok(bytes)
+}
+
+enum ParamValue<'a> {
+    Binary(Vec<u8>),
+    Quoted(String),
+    Token(&'a str),
+}
+
+impl ParamValue<'_> {
+    fn into_bytes(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Binary(bytes) => Ok(bytes),
+            Self::Quoted(s) => decode_base64url(&s),
+            Self::Token(_) => Err(Error::Malformed),
+        }
+    }
+
+    fn into_string(self) -> Result<String, Error> {
+        match self {
+            Self::Quoted(s) => Ok(s),
+            Self::Token(s) => Ok(s.to_string()),
+            Self::Binary(_) => Err(Error::Malformed),
+        }
+    }
+
+    fn into_u64(self) -> Result<u64, Error> {
+        match self {
+            Self::Token(s) => parse_u64_strict(s),
+            Self::Quoted(s) => parse_u64_strict(&s),
+            Self::Binary(_) => Err(Error::Malformed),
+        }
+    }
+}
+
+/// Parses comma- or semicolon-separated `key=value` dictionary parameters,
+/// supporting RFC 9651 `:base64:`, quoted strings `"..."`, and tokens.
+fn parse_params(field: &str) -> Result<Vec<(&str, ParamValue<'_>)>, Error> {
+    if field.len() > MAX_FIELD_BYTES {
+        return Err(Error::Malformed);
+    }
+    let mut rest = field.trim_matches([' ', '\t']);
+    if rest.is_empty() {
+        return Err(Error::Malformed);
+    }
+
+    let mut params = Vec::new();
+    loop {
+        let (name, tail) = rest.split_once('=').ok_or(Error::Malformed)?;
+        let name = name.trim_matches([' ', '\t']);
+        if !is_token(name) {
+            return Err(Error::Malformed);
+        }
+        let tail = tail.trim_start_matches([' ', '\t']);
+        let (value, after) = if let Some(after_colon) = tail.strip_prefix(':') {
+            let (inner, after) = after_colon.split_once(':').ok_or(Error::Malformed)?;
+            (ParamValue::Binary(decode_sf_binary_inner(inner)?), after)
+        } else if let Some(quoted) = tail.strip_prefix('"') {
+            let (raw, after) = quoted_string(quoted)?;
+            (ParamValue::Quoted(unescape_quoted(raw)), after)
+        } else {
+            let end = tail.find([',', ';', ' ', '\t']).unwrap_or(tail.len());
+            let (token, after) = tail.split_at(end);
+            if !is_token(token) {
+                return Err(Error::Malformed);
+            }
+            (ParamValue::Token(token), after)
+        };
+
+        params.push((name, value));
+
+        let tail = after.trim_start_matches([' ', '\t']);
+        if tail.is_empty() {
+            break;
+        }
+        let next = tail
+            .strip_prefix(',')
+            .or_else(|| tail.strip_prefix(';'))
+            .ok_or(Error::Malformed)?
+            .trim_start_matches([' ', '\t']);
+        if next.is_empty() {
+            return Err(Error::Malformed);
+        }
+        rest = next;
+    }
+
+    Ok(params)
 }
 
 fn validate_url(url: &Url) -> Result<(), Error> {
@@ -111,44 +220,31 @@ impl SpendChallenge {
     /// When `origin_base` is `Some`, relative `moderator_url` or `response_url`
     /// values are resolved against it.
     pub fn parse(field: &str, origin_base: Option<&Url>) -> Result<Self, Error> {
-        if field.len() > MAX_FIELD_BYTES {
-            return Err(Error::Malformed);
-        }
-        let trimmed = field.trim();
-        if trimmed.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let scoped = format!("Mole {trimmed}");
-        let mut parser = ChallengeParser::new(&scoped);
-        let item = match (parser.next(), parser.next()) {
-            (Some(Ok(item)), None) => item,
-            _ => return Err(Error::Malformed),
-        };
+        let params = parse_params(field)?;
 
-        let mut seen = HashSet::with_capacity(item.params.len());
+        let mut seen = HashSet::with_capacity(params.len());
         let mut moderator_url: Option<String> = None;
         let mut response_url: Option<String> = None;
         let mut spend: Option<u64> = None;
         let mut max_top_up: Option<u64> = None;
         let mut spend_context: Option<Vec<u8>> = None;
 
-        for (name, value) in &item.params {
+        for (name, value) in params {
             let lower = name.to_ascii_lowercase();
-            let canonical = if lower == "max_top_up" {
-                "max-top-up".to_string()
+            let canonical = if lower == "max-top-up" {
+                "max_top_up".to_string()
             } else {
                 lower
             };
             if !seen.insert(canonical.clone()) {
                 return Err(Error::Malformed);
             }
-            let unescaped = value.to_unescaped();
             match canonical.as_str() {
-                "moderator_url" => moderator_url = Some(unescaped),
-                "response_url" => response_url = Some(unescaped),
-                "spend" => spend = Some(parse_u64_strict(&unescaped)?),
-                "max-top-up" => max_top_up = Some(parse_u64_strict(&unescaped)?),
-                "spend_context" => spend_context = Some(decode_base64url(&unescaped)?),
+                "moderator_url" => moderator_url = Some(value.into_string()?),
+                "response_url" => response_url = Some(value.into_string()?),
+                "spend" => spend = Some(value.into_u64()?),
+                "max_top_up" => max_top_up = Some(value.into_u64()?),
+                "spend_context" => spend_context = Some(value.into_bytes()?),
                 _ => {}
             }
         }
@@ -218,120 +314,126 @@ impl fmt::Display for SpendChallenge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "moderator_url=\"{}\", response_url=\"{}\", spend={}, max-top-up={}, spend_context=\"{}\"",
+            "moderator_url=\"{}\", response_url=\"{}\", spend={}, max_top_up={}, spend_context={}",
             escape_quoted(self.moderator_url.as_str()),
             escape_quoted(self.response_url.as_str()),
             self.spend,
             self.max_top_up,
-            encode_base64url(&self.spend_context),
+            encode_sf_binary(&self.spend_context),
         )
     }
 }
 
-/// A `Mole-Spend-Proof` header value.
+/// A `Mole-Spend-Receipt` header value.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpendProof {
-    proof: Vec<u8>,
-    close_context: Option<Vec<u8>>,
+pub struct SpendReceipt {
+    receipt: Vec<u8>,
 }
 
-impl SpendProof {
-    pub fn new(proof: Vec<u8>, close_context: Option<Vec<u8>>) -> Result<Self, Error> {
-        if proof.is_empty() || proof.len() > MAX_MESSAGE_BYTES {
+impl SpendReceipt {
+    pub fn new(receipt: Vec<u8>) -> Result<Self, Error> {
+        if receipt.is_empty() || receipt.len() > MAX_MESSAGE_BYTES {
             return Err(Error::Malformed);
         }
-        if let Some(ctx) = &close_context
-            && ctx.len() > MAX_MESSAGE_BYTES
+        Ok(Self { receipt })
+    }
+
+    /// Parses a `Mole-Spend-Receipt` header value (`receipt=:...:` or
+    /// `receipt="..."`).
+    pub fn parse(field: &str) -> Result<Self, Error> {
+        let params = parse_params(field)?;
+        let mut seen = HashSet::with_capacity(params.len());
+        let mut receipt: Option<Vec<u8>> = None;
+
+        for (name, value) in params {
+            let lower = name.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                return Err(Error::Malformed);
+            }
+            if lower == "receipt" {
+                receipt = Some(value.into_bytes()?);
+            }
+        }
+
+        Self::new(receipt.ok_or(Error::Malformed)?)
+    }
+
+    pub fn receipt(&self) -> &[u8] {
+        &self.receipt
+    }
+}
+
+impl fmt::Display for SpendReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "receipt={}", encode_sf_binary(&self.receipt))
+    }
+}
+
+/// A `Mole-Update` response header value initiating delayed `/finalize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoleUpdate {
+    receipt: Vec<u8>,
+    refund_context: Vec<u8>,
+}
+
+impl MoleUpdate {
+    pub fn new(receipt: Vec<u8>, refund_context: Vec<u8>) -> Result<Self, Error> {
+        if receipt.is_empty()
+            || receipt.len() > MAX_MESSAGE_BYTES
+            || refund_context.is_empty()
+            || refund_context.len() > MAX_MESSAGE_BYTES
         {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            proof,
-            close_context,
+            receipt,
+            refund_context,
         })
     }
 
-    /// Parses a `Mole-Spend-Proof` header value (`proof="..."` with optional
-    /// `close_context="..."`, separated by `,` or `;`).
+    /// Parses a `Mole-Update` header value (`receipt` and `refund_context`
+    /// separated by `,` or `;`).
     pub fn parse(field: &str) -> Result<Self, Error> {
-        if field.len() > MAX_FIELD_BYTES {
-            return Err(Error::Malformed);
-        }
-        let mut rest = field.trim();
-        if rest.is_empty() {
-            return Err(Error::Malformed);
-        }
+        let params = parse_params(field)?;
+        let mut seen = HashSet::with_capacity(params.len());
+        let mut receipt: Option<Vec<u8>> = None;
+        let mut refund_context: Option<Vec<u8>> = None;
 
-        let mut seen = HashSet::new();
-        let mut proof: Option<Vec<u8>> = None;
-        let mut close_context: Option<Vec<u8>> = None;
-
-        loop {
-            let (name, tail) = rest.split_once('=').ok_or(Error::Malformed)?;
-            let name = name.trim();
-            if !is_token(name) {
-                return Err(Error::Malformed);
-            }
-            let tail = tail.trim_start_matches([' ', '\t']);
-            let (value, tail) = match tail.strip_prefix('"') {
-                Some(quoted) => {
-                    let (raw, after) = quoted_string(quoted)?;
-                    (unescape_quoted(raw), after)
-                }
-                None => {
-                    let end = tail.find([',', ';', ' ', '\t']).unwrap_or(tail.len());
-                    let (token, after) = tail.split_at(end);
-                    if !is_token(token) {
-                        return Err(Error::Malformed);
-                    }
-                    (token.to_string(), after)
-                }
-            };
-
+        for (name, value) in params {
             let lower = name.to_ascii_lowercase();
             if !seen.insert(lower.clone()) {
                 return Err(Error::Malformed);
             }
             match lower.as_str() {
-                "proof" => proof = Some(decode_base64url(&value)?),
-                "close_context" => close_context = Some(decode_base64url(&value)?),
+                "receipt" => receipt = Some(value.into_bytes()?),
+                "refund_context" => refund_context = Some(value.into_bytes()?),
                 _ => {}
             }
-
-            let tail = tail.trim_start_matches([' ', '\t']);
-            if tail.is_empty() {
-                break;
-            }
-            let next = tail
-                .strip_prefix(',')
-                .or_else(|| tail.strip_prefix(';'))
-                .ok_or(Error::Malformed)?
-                .trim_start_matches([' ', '\t']);
-            if next.is_empty() {
-                return Err(Error::Malformed);
-            }
-            rest = next;
         }
 
-        Self::new(proof.ok_or(Error::Malformed)?, close_context)
+        Self::new(
+            receipt.ok_or(Error::Malformed)?,
+            refund_context.ok_or(Error::Malformed)?,
+        )
     }
 
-    pub fn proof(&self) -> &[u8] {
-        &self.proof
+    pub fn receipt(&self) -> &[u8] {
+        &self.receipt
     }
 
-    pub fn close_context(&self) -> Option<&[u8]> {
-        self.close_context.as_deref()
+    pub fn refund_context(&self) -> &[u8] {
+        &self.refund_context
     }
 }
 
-impl fmt::Display for SpendProof {
+impl fmt::Display for MoleUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "proof=\"{}\"", encode_base64url(&self.proof))?;
-        if let Some(ctx) = &self.close_context {
-            write!(f, ", close_context=\"{}\"", encode_base64url(ctx))?;
-        }
-        Ok(())
+        write!(
+            f,
+            "receipt={}, refund_context={}",
+            encode_sf_binary(&self.receipt),
+            encode_sf_binary(&self.refund_context),
+        )
     }
 }
 
@@ -444,18 +546,19 @@ mod tests {
     use crate::{EndorsementPolicy, Moderator};
 
     #[test]
-    fn spend_challenge_and_proof_roundtrip_and_rejection() {
+    fn spend_challenge_receipt_update_roundtrip_and_rejection() {
         let mod_url = Url::parse("https://mod.example/mole").unwrap();
         let resp_url = Url::parse("https://origin.example/respond?id=1").unwrap();
         let challenge =
             SpendChallenge::new(mod_url.clone(), resp_url.clone(), 5, 10, b"ctx".to_vec()).unwrap();
         let header = challenge.to_string();
-        assert!(header.contains("max-top-up=10"));
+        assert!(header.contains("max_top_up=10"));
+        assert!(header.contains("spend_context=:Y3R4:"));
         assert_eq!(SpendChallenge::parse(&header, None).unwrap(), challenge);
 
-        // Accepts underscore variant `max_top_up` and relative URLs with base.
+        // Accepts hyphen variant `max-top-up`, quoted base64url, and relative URLs with base.
         let relative = format!(
-            "moderator_url=\"https://mod.example/mole\", response_url=\"/respond?id=1\", spend=5, max_top_up=10, spend_context=\"{}\"",
+            "moderator_url=\"https://mod.example/mole\", response_url=\"/respond?id=1\", spend=5, max-top-up=10, spend_context=\"{}\"",
             encode_base64url(b"ctx")
         );
         let base = Url::parse("https://origin.example/app/page").unwrap();
@@ -492,59 +595,94 @@ mod tests {
             Err(Error::Mismatch)
         ));
 
-        // Rejects duplicate max-top-up / max_top_up, overflow, non-HTTPS, missing params.
-        let dup = format!("{header}, max_top_up=1");
+        // Rejects duplicate max_top_up / max-top-up, overflow, non-HTTPS, unquoted bytes, non-canonical sf-binary.
+        let dup = format!("{header}, max-top-up=1");
         assert!(matches!(
             SpendChallenge::parse(&dup, None),
             Err(Error::Malformed)
         ));
         let overflow = format!(
-            "moderator_url=\"https://mod.example/\", response_url=\"https://mod.example/\", spend={}, max-top-up=1, spend_context=\"\"",
+            "moderator_url=\"https://mod.example/\", response_url=\"https://mod.example/\", spend={}, max_top_up=1, spend_context=::",
             u64::MAX
         );
         assert!(matches!(
             SpendChallenge::parse(&overflow, None),
             Err(Error::Amount)
         ));
-        let insecure = "moderator_url=\"http://mod.example/\", response_url=\"https://mod.example/\", spend=1, max-top-up=0, spend_context=\"\"";
+        let insecure = "moderator_url=\"http://mod.example/\", response_url=\"https://mod.example/\", spend=1, max_top_up=0, spend_context=::";
         assert!(matches!(
             SpendChallenge::parse(insecure, None),
             Err(Error::Malformed)
         ));
+        let unquoted_ctx = "moderator_url=\"https://mod.example/\", response_url=\"https://mod.example/\", spend=1, max_top_up=0, spend_context=Y3R4";
+        assert!(matches!(
+            SpendChallenge::parse(unquoted_ctx, None),
+            Err(Error::Malformed)
+        ));
+        // Non-canonical trailing bits in sf-binary (0x01 in last bit of 'B' vs 'A' for "AA==").
+        let non_canonical = "moderator_url=\"https://mod.example/\", response_url=\"https://mod.example/\", spend=1, max_top_up=0, spend_context=:AB==:";
+        assert!(matches!(
+            SpendChallenge::parse(non_canonical, None),
+            Err(Error::Malformed)
+        ));
 
-        // SpendProof roundtrip with comma and semicolon separators.
-        let proof = SpendProof::new(b"proof-bytes".to_vec(), Some(b"close".to_vec())).unwrap();
-        let proof_hdr = proof.to_string();
-        assert_eq!(SpendProof::parse(&proof_hdr).unwrap(), proof);
+        // SpendReceipt roundtrip (sf-binary Display + quoted base64url compat).
+        let receipt = SpendReceipt::new(b"receipt-bytes".to_vec()).unwrap();
+        let receipt_hdr = receipt.to_string();
+        assert!(receipt_hdr.starts_with("receipt=:"));
+        assert_eq!(SpendReceipt::parse(&receipt_hdr).unwrap(), receipt);
+        let quoted_receipt = format!("receipt=\"{}\"", encode_base64url(b"receipt-bytes"));
+        assert_eq!(SpendReceipt::parse(&quoted_receipt).unwrap(), receipt);
+        assert!(matches!(
+            SpendReceipt::parse("receipt=::"),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            SpendReceipt::parse("receipt=AA"),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            SpendReceipt::parse("receipt=:AA==:, receipt=:AA==:"),
+            Err(Error::Malformed)
+        ));
+
+        // MoleUpdate roundtrip with comma and semicolon separators and quoted base64url compat.
+        let update = MoleUpdate::new(b"rcpt".to_vec(), b"rctx".to_vec()).unwrap();
+        let update_hdr = update.to_string();
+        assert_eq!(MoleUpdate::parse(&update_hdr).unwrap(), update);
         let semi = format!(
-            "proof=\"{}\"; close_context=\"{}\"",
-            encode_base64url(b"proof-bytes"),
-            encode_base64url(b"close")
+            "receipt=\"{}\"; refund_context=\"{}\"",
+            encode_base64url(b"rcpt"),
+            encode_base64url(b"rctx")
         );
-        assert_eq!(SpendProof::parse(&semi).unwrap(), proof);
+        assert_eq!(MoleUpdate::parse(&semi).unwrap(), update);
         assert!(matches!(
-            SpendProof::parse("proof=\"\""),
+            MoleUpdate::parse("receipt=:AA==:"),
             Err(Error::Malformed)
         ));
         assert!(matches!(
-            SpendProof::parse("proof=\"AA\", proof=\"AA\""),
+            MoleUpdate::parse("receipt=::, refund_context=:AA==:"),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            MoleUpdate::parse("receipt=:AA==:, refund_context=:AA==:, receipt=:AA==:"),
             Err(Error::Malformed)
         ));
 
-        // Content-Type checks across v2 media types.
+        // Content-Type checks across PR #206 media types.
         check_content_type(ENDORSEMENT_REQUEST, ENDORSEMENT_REQUEST).unwrap();
-        check_content_type(
-            "application/mole-credential-request; type=\"7015\"",
-            CREDENTIAL_REQUEST,
-        )
-        .unwrap();
+        check_content_type(ISSUANCE_RESPONSE, ISSUANCE_RESPONSE).unwrap();
+        check_content_type(PRESENTATION_AND_UPDATE, PRESENTATION_AND_UPDATE).unwrap();
+        check_content_type(RECEIPT_AND_UPDATE, RECEIPT_AND_UPDATE).unwrap();
+        check_content_type(FINALIZE, FINALIZE).unwrap();
+        check_content_type(UPDATE, UPDATE).unwrap();
         check_content_type(
             "application/mole-moderator-configuration+json; charset=utf-8",
             MODERATOR_CONFIGURATION,
         )
         .unwrap();
         assert!(matches!(
-            check_content_type(ENDORSEMENT_REQUEST, CREDENTIAL_REQUEST),
+            check_content_type(ENDORSEMENT_REQUEST, ISSUANCE_RESPONSE),
             Err(Error::Mismatch)
         ));
     }

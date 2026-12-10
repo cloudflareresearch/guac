@@ -18,8 +18,11 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use guac::{
     Anchor, AnchorSet, EndorsementPolicy, Moderator, PresentationOutcome, UpdatePolicy,
-    http::{self as mole, SpendChallenge, SpendProof},
-    protocol::{CredentialPresentation, CredentialRequest, EndorsementRequest, RecoveryHandle},
+    http::{self as mole, MoleUpdate, SpendChallenge, SpendReceipt},
+    protocol::{
+        CredentialPresentation, CredentialRequest, EndorsementRequest, NO_ENDORSEMENT,
+        RecoveryHandle, VOLE_IHAT,
+    },
     storage::MemoryStore,
 };
 use serde_json::{Value, json};
@@ -31,19 +34,21 @@ const COST: u64 = 2;
 struct Server {
     origin: String,
     anchor: Anchor,
+    retiring_moderator: Moderator,
     moderator: Moderator,
     store: MemoryStore,
     /// Authorization code -> (S256 challenge, redirect URI).
     codes: Mutex<HashMap<String, (String, String)>>,
-    /// One-time spend proofs accepted by `/counter`.
-    valid_proofs: Mutex<HashSet<Vec<u8>>>,
-    /// Held spend proofs -> RecoveryHandle for `/moderator/finalize`.
-    held_proofs: Mutex<HashMap<Vec<u8>, RecoveryHandle>>,
+    /// One-time spend receipts accepted by `/counter`.
+    valid_receipts: Mutex<HashSet<Vec<u8>>>,
+    /// Held spend receipts -> RecoveryHandle for `/moderator/finalize`.
+    held_receipts: Mutex<HashMap<Vec<u8>, RecoveryHandle>>,
     approval: bool,
     delayed: AtomicBool,
     counter: AtomicU64,
     plain_hits: AtomicU64,
     lose_next: AtomicBool,
+    reject_next_present: AtomicBool,
     slow: AtomicBool,
 }
 
@@ -164,23 +169,33 @@ impl Server {
                 )
             }
             ("GET", "/moderator/config") => {
+                let retiring = self.retiring_moderator.configuration();
                 let c = self.moderator.configuration();
                 let anchor = self.anchor.configuration();
                 reply(
                     200,
-                    &[],
+                    &[("Content-Type", mole::MODERATOR_CONFIGURATION.into())],
                     json!({
-                        "issuance-uri": c.endpoint().as_str(),
-                        "present-uri": format!("{}/moderator/present", self.origin),
-                        "finalize-uri": format!("{}/moderator/finalize", self.origin),
-                        "credential-keys": [
-                            { "credential-type": 0x7015, "ciphersuite": "unknown" },
+                        "issue_url": c.endpoint().as_str(),
+                        "present_url": format!("{}/moderator/present", self.origin),
+                        "finalize_url": format!("{}/moderator/finalize", self.origin),
+                        "credential_keys": [
+                            { "credential_type": 0x7015, "ciphersuite": "unknown" },
                             {
-                                "credential-type": 0x7015,
+                                "credential_type": 0x7015,
                                 "ciphersuite": "FAEST-EM-128F-UOV-IP",
-                                "credential-key": B64.encode(c.public_key()),
-                                "credential-context": B64.encode(c.credential_context()),
-                                "result-retention": 60
+                                "public_key": B64.encode(retiring.public_key()),
+                                "credential_context": B64.encode(retiring.credential_context()),
+                                "result_retention": 60,
+                                "issuance": false
+                            },
+                            {
+                                "credential_type": 0x7015,
+                                "ciphersuite": "FAEST-EM-128F-UOV-IP",
+                                "public_key": B64.encode(c.public_key()),
+                                "credential_context": B64.encode(c.credential_context()),
+                                "result_retention": 60,
+                                "issuance": true
                             },
                         ],
                         "endorsements": [
@@ -198,25 +213,50 @@ impl Server {
                 )
             }
             ("POST", "/moderator/issue") => {
+                if request.body.is_empty() {
+                    let challenge = self.moderator.redemption_challenge(now());
+                    return Some(reply(
+                        200,
+                        &[("Cache-Control", "no-store".into())],
+                        challenge.to_bytes(),
+                    ));
+                }
                 mole::check_content_type(
                     request.headers.get("content-type")?,
-                    mole::CREDENTIAL_REQUEST,
+                    mole::ISSUANCE_REQUEST,
                 )
                 .ok()?;
-                let cred_req = CredentialRequest::from_bytes(&request.body).ok()?;
+                let value: Value = serde_json::from_slice(&request.body).ok()?;
+                let redemption = B64.decode(value.get("redemption")?.as_str()?).ok()?;
+                let issuance = B64.decode(value.get("issuance_request")?.as_str()?).ok()?;
+                let endorsement_type = if redemption.is_empty() {
+                    NO_ENDORSEMENT
+                } else {
+                    VOLE_IHAT
+                };
+                let cred_req =
+                    CredentialRequest::from_parts(endorsement_type, &redemption, &issuance).ok()?;
                 match self.moderator.issue(&self.store, &cred_req, 8, now()) {
                     Ok(outcome) => reply(
                         200,
                         &[
-                            ("Content-Type", mole::CREDENTIAL_RESPONSE.into()),
+                            ("Content-Type", mole::ISSUANCE_RESPONSE.into()),
                             ("Cache-Control", "no-store".into()),
                         ],
                         outcome.into_response().to_bytes(),
                     ),
-                    Err(e) => reply(401, &[], format!("{e}")),
+                    Err(e) => reply(422, &[], format!("{e}")),
                 }
             }
             ("POST", "/moderator/present") => {
+                mole::check_content_type(
+                    request.headers.get("content-type")?,
+                    mole::PRESENTATION_AND_UPDATE,
+                )
+                .ok()?;
+                if self.reject_next_present.swap(false, Ordering::SeqCst) {
+                    return Some(reply(422, &[], "rejected presentation"));
+                }
                 let value: Value = serde_json::from_slice(&request.body).ok()?;
                 let spend = value.get("spend")?.as_u64()?;
                 let max_top_up = value.get("max_top_up")?.as_u64()?;
@@ -247,25 +287,29 @@ impl Server {
                     );
                     match outcome {
                         Ok(PresentationOutcome::Accepted(None)) => {
-                            let proof = rand_bytes(16);
-                            self.valid_proofs.lock().unwrap().insert(proof.clone());
-                            self.held_proofs
+                            let receipt = rand_bytes(16);
+                            self.valid_receipts.lock().unwrap().insert(receipt.clone());
+                            self.held_receipts
                                 .lock()
                                 .unwrap()
-                                .insert(proof.clone(), handle);
+                                .insert(receipt.clone(), handle);
                             reply(
                                 200,
-                                &[("Content-Type", "application/json".into())],
-                                json!({ "spend_proof": B64.encode(&proof) }).to_string(),
+                                &[("Content-Type", mole::RECEIPT_AND_UPDATE.into())],
+                                json!({ "receipt": B64.encode(&receipt) }).to_string(),
                             )
                         }
                         Ok(PresentationOutcome::Recovered(Some(update))) => reply(
                             409,
-                            &[("Content-Type", "application/json".into())],
+                            &[("Content-Type", mole::RECEIPT_AND_UPDATE.into())],
                             json!({ "update": B64.encode(update.to_bytes()) }).to_string(),
                         ),
-                        Ok(PresentationOutcome::Recovered(None)) => reply(409, &[], "still held"),
-                        _ => reply(401, &[], "invalid presentation"),
+                        Ok(PresentationOutcome::Recovered(None)) => reply(
+                            409,
+                            &[("Content-Type", mole::RECEIPT_AND_UPDATE.into())],
+                            json!({}).to_string(),
+                        ),
+                        _ => reply(422, &[], "invalid presentation"),
                     }
                 } else {
                     let outcome = self.moderator.process(
@@ -282,13 +326,13 @@ impl Server {
                             if self.lose_next.swap(false, Ordering::SeqCst) {
                                 return None; // Committed in store, response lost.
                             }
-                            let proof = rand_bytes(16);
-                            self.valid_proofs.lock().unwrap().insert(proof.clone());
+                            let receipt = rand_bytes(16);
+                            self.valid_receipts.lock().unwrap().insert(receipt.clone());
                             reply(
                                 200,
-                                &[("Content-Type", "application/json".into())],
+                                &[("Content-Type", mole::RECEIPT_AND_UPDATE.into())],
                                 json!({
-                                    "spend_proof": B64.encode(&proof),
+                                    "receipt": B64.encode(&receipt),
                                     "update": B64.encode(update.to_bytes()),
                                 })
                                 .to_string(),
@@ -296,26 +340,25 @@ impl Server {
                         }
                         Ok(PresentationOutcome::Recovered(Some(update))) => reply(
                             409,
-                            &[("Content-Type", "application/json".into())],
+                            &[("Content-Type", mole::RECEIPT_AND_UPDATE.into())],
                             json!({ "update": B64.encode(update.to_bytes()) }).to_string(),
                         ),
-                        _ => reply(401, &[], "invalid presentation"),
+                        _ => reply(422, &[], "invalid presentation"),
                     }
                 }
             }
             ("POST", "/moderator/finalize") => {
-                let ct = request
-                    .headers
-                    .get("content-type")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                if ct.eq_ignore_ascii_case("application/mole-recovery-request") {
-                    let handle = RecoveryHandle::from_bytes(&request.body).ok()?;
+                mole::check_content_type(request.headers.get("content-type")?, mole::FINALIZE)
+                    .ok()?;
+                let value: Value = serde_json::from_slice(&request.body).ok()?;
+                if let Some(recovery_b64) = value.get("recovery").and_then(Value::as_str) {
+                    let handle_bytes = B64.decode(recovery_b64).ok()?;
+                    let handle = RecoveryHandle::from_bytes(&handle_bytes).ok()?;
                     return Some(match self.moderator.recover(&self.store, &handle, now()) {
                         Ok(Some(update)) => reply(
                             200,
                             &[
-                                ("Content-Type", mole::CREDENTIAL_UPDATE.into()),
+                                ("Content-Type", mole::UPDATE.into()),
                                 ("Cache-Control", "no-store".into()),
                             ],
                             update.to_bytes(),
@@ -323,14 +366,13 @@ impl Server {
                         _ => reply(404, &[], ""),
                     });
                 }
-                let value: Value = serde_json::from_slice(&request.body).ok()?;
-                let proof = B64.decode(value.get("spend_proof")?.as_str()?).ok()?;
-                let close_context = value
-                    .get("close_context")
+                let receipt = B64.decode(value.get("receipt")?.as_str()?).ok()?;
+                let refund_context = value
+                    .get("refund_context")
                     .and_then(Value::as_str)
                     .and_then(|s| B64.decode(s).ok());
-                let handle = *self.held_proofs.lock().unwrap().get(&proof)?;
-                let refund = if close_context.as_deref() == Some(b"refund=1") {
+                let handle = *self.held_receipts.lock().unwrap().get(&receipt)?;
+                let refund = if refund_context.as_deref() == Some(b"refund=1") {
                     1
                 } else {
                     0
@@ -345,7 +387,7 @@ impl Server {
                 reply(
                     200,
                     &[
-                        ("Content-Type", mole::CREDENTIAL_UPDATE.into()),
+                        ("Content-Type", mole::UPDATE.into()),
                         ("Cache-Control", "no-store".into()),
                     ],
                     update.to_bytes(),
@@ -375,13 +417,13 @@ impl Server {
                         "{\"error\":\"pay\"}",
                     )
                 };
-                let Some(raw) = request.headers.get("mole-spend-proof") else {
+                let Some(raw) = request.headers.get("mole-spend-receipt") else {
                     return Some(fresh());
                 };
-                let Ok(sp) = SpendProof::parse(raw) else {
+                let Ok(sr) = SpendReceipt::parse(raw) else {
                     return Some(fresh());
                 };
-                if !self.valid_proofs.lock().unwrap().remove(sp.proof()) {
+                if !self.valid_receipts.lock().unwrap().remove(sr.receipt()) {
                     return Some(fresh());
                 }
                 assert_eq!(
@@ -391,9 +433,9 @@ impl Server {
                 let count = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut headers = vec![("Cache-Control", "no-store".into())];
                 if self.delayed.load(Ordering::SeqCst) {
-                    let reply_proof =
-                        SpendProof::new(sp.proof().to_vec(), Some(b"refund=1".to_vec())).unwrap();
-                    headers.push(("Mole-Spend-Proof", reply_proof.to_string()));
+                    let update_hdr =
+                        MoleUpdate::new(sr.receipt().to_vec(), b"refund=1".to_vec()).unwrap();
+                    headers.push(("Mole-Update", update_hdr.to_string()));
                 }
                 reply(200, &headers, format!("{{\"counter\":{count}}}"))
             }
@@ -415,6 +457,13 @@ fn serve(approval: bool) -> Arc<Server> {
         NonZeroU16::new(2).unwrap(),
     )
     .unwrap();
+    let retiring_moderator = Moderator::generate(
+        &format!("{origin}/moderator/issue"),
+        b"retiring".to_vec(),
+        EndorsementPolicy::Required(set.clone()),
+        60,
+    )
+    .unwrap();
     let moderator = Moderator::generate(
         &format!("{origin}/moderator/issue"),
         b"test".to_vec(),
@@ -425,16 +474,18 @@ fn serve(approval: bool) -> Arc<Server> {
     let server = Arc::new(Server {
         origin,
         anchor,
+        retiring_moderator,
         moderator,
         store: MemoryStore::default(),
         codes: Mutex::default(),
-        valid_proofs: Mutex::default(),
-        held_proofs: Mutex::default(),
+        valid_receipts: Mutex::default(),
+        held_receipts: Mutex::default(),
         approval,
         delayed: AtomicBool::new(false),
         counter: AtomicU64::new(0),
         plain_hits: AtomicU64::new(0),
         lose_next: AtomicBool::new(false),
+        reject_next_present: AtomicBool::new(false),
         slow: AtomicBool::new(false),
     });
     let shared = Arc::clone(&server);
@@ -843,6 +894,31 @@ fn endorse_issue_spend_recover() {
             .contains("has 1 credits; this request costs 2")
     );
     assert_eq!(balance(home, "c"), 1);
+
+    // 422 rejection from `/present` discards the presented credential (exit 1, not 75).
+    server.reject_next_present.store(true, Ordering::SeqCst);
+    let rejected = run(
+        home,
+        &[
+            "curl",
+            "-c",
+            "c2",
+            "--",
+            "-X",
+            "POST",
+            "--data-binary",
+            &data,
+            &counter,
+        ],
+    );
+    assert_eq!(
+        rejected.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("422"));
+    assert!(!run(home, &["credential", "show", "c2"]).status.success());
 
     let status: Value = serde_json::from_str(&ok(home, &["--json", "status"])).unwrap();
     assert_eq!(status["pending"].as_array().unwrap().len(), 0);

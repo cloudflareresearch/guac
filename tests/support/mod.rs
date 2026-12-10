@@ -43,6 +43,8 @@ pub struct Transcript {
     pub endpoint: String,
     pub credential_context: String,
     pub retention_seconds: String,
+    /// Hex of `RedemptionChallenge::to_bytes()` (34 bytes).
+    pub redemption_challenge: String,
     /// Hex of `CredentialRequest::to_bytes()`.
     pub issuance_request: String,
     pub issuance_state_raw: String,
@@ -94,6 +96,7 @@ pub fn capture(
     let mut endorsement_storage_initial = None;
     let mut endorsement_storage_after_present = None;
 
+    let redemption_challenge = moderator.redemption_challenge(100);
     let (request, pending_issuance) = if let Some(index) = anchor_index {
         let anchor = anchors.get(index).ok_or("invalid Anchor index")?;
         let (req, pending) = anchor.configuration().request_endorsement()?;
@@ -103,11 +106,13 @@ pub fn capture(
         endorsement_response = Some(hex::encode(resp.to_bytes()));
         let mut endorsement = pending.finalize(&resp)?;
         endorsement_storage_initial = Some(hex::encode(endorsement.to_storage_bytes()));
-        let pair = endorsement.present(moderator.configuration())?;
+        let pair = endorsement.present(moderator.configuration(), &redemption_challenge)?;
         endorsement_storage_after_present = Some(hex::encode(endorsement.to_storage_bytes()));
         pair
     } else {
-        moderator.configuration().request_credential()?
+        moderator
+            .configuration()
+            .request_credential(&redemption_challenge)?
     };
 
     let issuance_state = pending_issuance.to_storage_bytes();
@@ -174,6 +179,7 @@ pub fn capture(
         endpoint: moderator.configuration().endpoint().to_string(),
         credential_context: hex::encode(moderator.configuration().credential_context()),
         retention_seconds: "60".into(),
+        redemption_challenge: hex::encode(redemption_challenge.to_bytes()),
         issuance_request: hex::encode(request.to_bytes()),
         issuance_state_raw: hex::encode(&issuance_payload[..vole_mole::act::PENDING_TOKEN_BYTES]),
         issuance_state: hex::encode(&issuance_state),

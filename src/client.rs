@@ -7,8 +7,8 @@ use crate::{
     protocol::{
         CredentialChallenge, CredentialNullifier, CredentialPresentation, CredentialRequest,
         CredentialResponse, CredentialUpdate, EndorsementRequest, EndorsementResponse,
-        NO_ENDORSEMENT, Reader, RecoveryHandle, SeedRng, VECTOR_PREFIX, VOLE_ACT, VOLE_IHAT,
-        canonical_digest, digest, put_vector,
+        NO_ENDORSEMENT, Reader, RecoveryHandle, RedemptionChallenge, SeedRng, VECTOR_PREFIX,
+        VOLE_ACT, VOLE_IHAT, digest, put_vector, redemption_challenge_digest,
     },
 };
 
@@ -173,16 +173,20 @@ impl Endorsement {
         set.presentation_limit().get().saturating_sub(used)
     }
 
-    /// Presents this endorsement to `moderator` and builds the paired VOLE-ACT
-    /// credential issuance request. Advances the per-Moderator show counter
-    /// only on success.
+    /// Presents this endorsement to `moderator` against `challenge` and builds
+    /// the paired VOLE-ACT credential issuance request. Advances the
+    /// per-Moderator show counter only on success.
     pub fn present(
         &mut self,
         moderator: &ModeratorConfig,
+        challenge: &RedemptionChallenge,
     ) -> Result<(CredentialRequest, PendingIssuance), Error> {
         let EndorsementPolicy::Required(set) = moderator.endorsements() else {
             return Err(Error::Mismatch);
         };
+        if challenge.endorsement_type() != VOLE_IHAT {
+            return Err(Error::Mismatch);
+        }
         if set.epoch != self.config.epoch
             || !set
                 .keys
@@ -197,7 +201,7 @@ impl Endorsement {
             return Err(Error::Replay);
         }
         let (issuance, pending_issuance) = build_issuance(moderator)?;
-        let challenge_digest = canonical_digest(VOLE_ACT, &issuance);
+        let challenge_digest = redemption_challenge_digest(challenge, &issuance);
         let ihat_anchors = set.ihat_anchors();
         let redeem_cfg = vole_mole::ihat::RedeemConfig::new(
             &ihat_anchors,
@@ -271,8 +275,13 @@ impl Endorsement {
 
 impl ModeratorConfig {
     /// Starts credential issuance for a Moderator whose policy is `NotRequired`.
-    pub fn request_credential(&self) -> Result<(CredentialRequest, PendingIssuance), Error> {
-        if !matches!(self.endorsements, EndorsementPolicy::NotRequired) {
+    pub fn request_credential(
+        &self,
+        challenge: &RedemptionChallenge,
+    ) -> Result<(CredentialRequest, PendingIssuance), Error> {
+        if !matches!(self.endorsements, EndorsementPolicy::NotRequired)
+            || challenge.endorsement_type() != NO_ENDORSEMENT
+        {
             return Err(Error::Mismatch);
         }
         let (issuance, pending) = build_issuance(self)?;

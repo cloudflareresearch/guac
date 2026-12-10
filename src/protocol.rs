@@ -218,6 +218,63 @@ impl CredentialPresentation {
     }
 }
 
+/// A Moderator's redemption challenge for 2-RTT credential issuance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedemptionChallenge {
+    pub(crate) endorsement_type: u16,
+    pub(crate) redemption_context: [u8; 32],
+}
+
+impl RedemptionChallenge {
+    pub fn from_parts(endorsement_type: u16, payload: &[u8]) -> Result<Self, Error> {
+        let endorsement_type = check_type(endorsement_type, &[NO_ENDORSEMENT, VOLE_IHAT])?;
+        let redemption_context: [u8; 32] = payload.try_into().map_err(|_| Error::Malformed)?;
+        Ok(Self {
+            endorsement_type,
+            redemption_context,
+        })
+    }
+
+    pub fn endorsement_type(&self) -> u16 {
+        self.endorsement_type
+    }
+
+    pub fn payload(&self) -> &[u8; 32] {
+        &self.redemption_context
+    }
+
+    /// Binary wire encoding: `endorsement_type (u16be) || redemption_context (32B)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(34);
+        out.extend_from_slice(&self.endorsement_type.to_be_bytes());
+        out.extend_from_slice(&self.redemption_context);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes)?;
+        let endorsement_type = u16::from_be_bytes(reader.array()?);
+        let payload = reader.take(32)?;
+        reader.finish()?;
+        Self::from_parts(endorsement_type, payload)
+    }
+}
+
+/// Challenge digest binding both a Moderator's fresh `RedemptionChallenge`
+/// and the accompanying VOLE-ACT issuance payload.
+pub(crate) fn redemption_challenge_digest(
+    challenge: &RedemptionChallenge,
+    issuance: &[u8],
+) -> [u8; 32] {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&canonical_digest(
+        challenge.endorsement_type,
+        &challenge.redemption_context,
+    ));
+    out.extend_from_slice(&canonical_digest(VOLE_ACT, issuance));
+    digest(&out)
+}
+
 /// An endorsement redemption and VOLE-ACT issuance request carried together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRequest {
@@ -275,10 +332,10 @@ impl CredentialRequest {
         Self::from_parts(endorsement_type, redemption, issuance)
     }
 
-    /// Non-interactive challenge digest binding the endorsement redemption to
-    /// the exact Moderator key, credential context, and ACT issuance request.
-    pub(crate) fn issuance_digest(&self) -> [u8; 32] {
-        canonical_digest(VOLE_ACT, &self.issuance)
+    /// Challenge digest binding the endorsement redemption to both the
+    /// Moderator's fresh `RedemptionChallenge` and the ACT issuance payload.
+    pub(crate) fn challenge_digest(&self, challenge: &RedemptionChallenge) -> [u8; 32] {
+        redemption_challenge_digest(challenge, &self.issuance)
     }
 }
 
