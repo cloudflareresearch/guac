@@ -1,85 +1,54 @@
 use std::num::NonZeroU16;
 
 use guac::{
-    Anchor, AnchorSet, Client, CredentialOutcome, EndorsementPolicy, GrantStep, IssuanceInput,
-    Moderator, PresentationOutcome, UpdatePolicy, storage::MemoryStore,
+    Anchor, AnchorSet, CredentialOutcome, EndorsementPolicy, IssuanceOutcome, Moderator,
+    PendingPresentation, PresentationOutcome, UpdatePolicy, storage::MemoryStore,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client;
     let epoch = b"demo-epoch-1".to_vec();
     let anchor = Anchor::generate(epoch.clone())?;
     let second_anchor = Anchor::generate(epoch)?;
-    let anchors = AnchorSet::new(&[
-        anchor.configuration().clone(),
-        second_anchor.configuration().clone(),
-    ])?;
+    let presentation_limit = NonZeroU16::new(2).expect("non-zero");
+    let anchors = AnchorSet::new(
+        &[
+            anchor.configuration().clone(),
+            second_anchor.configuration().clone(),
+        ],
+        presentation_limit,
+    )?;
     let moderator = Moderator::generate(
         "https://moderator.example/",
-        4,
         b"demo-credits-1".to_vec(),
         EndorsementPolicy::Required(anchors),
         60,
     )?;
+    let verifier = moderator.verifier();
     let store = MemoryStore::default();
 
-    // https://moderation-of-unlinkable-endorsements.github.io/internet-drafts/draft-jms-mole-architecture.html#fig-mole-architecture-endorsement
-    // Trust establishment is assumed in this in-process example.
-    //
-    // +--------+                 +--------+
-    // | Client |                 | Anchor |
-    // +---+----+                 +---+----+
-    //     |                          |
-    //     |<==Trust Establishment===>|
-    //     |                          |
-    //     +--- EndorsementRequest -->|
-    //     |<-- EndorsementResponse --+
-    //     |                          |
-    // EndorsementFinalization        |
-    //     |                          |
-    // `store` also holds the Anchor's grant session between the exchanges.
-    let (request, pending) = client.start_grant(anchor.configuration(), NonZeroU16::MIN);
-    let response = anchor.grant(&store, &request, 0, 30, NonZeroU16::MIN)?;
-    let GrantStep::Continue { request, pending } = pending.advance(&response)? else {
-        return Err("grant ended after the commitment".into());
-    };
-    let response = anchor.grant(&store, &request, 0, 30, NonZeroU16::MIN)?;
-    let GrantStep::Complete(mut endorsements) = pending.advance(&response)? else {
-        return Err("grant needs another exchange".into());
-    };
-    let endorsement = endorsements.pop().ok_or("grant produced no endorsement")?;
+    // 1-RTT VOLE-IHAT endorsement issuance (stateless Anchor).
+    let (endorsement_req, pending_endorsement) = anchor.configuration().request_endorsement()?;
+    let endorsement_resp = anchor.issue(&endorsement_req)?;
+    let mut endorsement = pending_endorsement.finalize(&endorsement_resp)?;
 
-    // https://moderation-of-unlinkable-endorsements.github.io/internet-drafts/draft-jms-mole-protocols.html#fig-credential-flow
-    //
-    // +--------+                             +-----------+
-    // | Client |                             | Moderator |
-    // +---+----+                             +-----+-----+
-    //     |                                        |
-    //     |<--------- ModeratorChallenge ----------+
-    //     +--- Redemption + IssuanceRequest ------>|
-    //     |<---------- IssuanceResponse -----------+
-    // Finalize                                    |
-    //     |                                        |
-    let challenge = moderator.redemption_challenge(0)?;
-    let (request, pending) = client.request_credential(
-        IssuanceInput::Endorsement(endorsement),
-        moderator.configuration(),
-        &challenge,
-    )?;
-    let credential = pending.finish(&moderator.issue(&store, &request, 8, 0)?)?;
+    // 2-RTT credential issuance:
+    //   Client -- POST /issue (empty)           --> Moderator
+    //   Client <-- 200 RedemptionChallenge      --- Moderator
+    //   Client -- POST /issue CredentialRequest --> Moderator
+    //   Client <-- 200 CredentialResponse       --- Moderator
+    let redemption_challenge = moderator.redemption_challenge(0);
+    let (cred_req, pending_issuance) =
+        endorsement.present(moderator.configuration(), &redemption_challenge)?;
+    let issuance_outcome = moderator.issue(&store, &cred_req, 8, 0)?;
+    assert!(matches!(issuance_outcome, IssuanceOutcome::Issued(_)));
+    let credential = pending_issuance.finalize(issuance_outcome.response())?;
+    println!("issued credential balance: {}", credential.balance());
 
-    // Continuing the same specification figure:
-    //
-    //     |<-------- CredentialChallenge ----------+
-    //     +-------- PresentationAndUpdate -------->|
-    //     |<-------------- Update? ----------------+
-    // Finalize                                    |
-    //     |                                        |
-    // The binding identifies the request; the Moderator recomputes it on presentation.
+    // First presentation: immediate settlement + recovery on lost response.
     let binding = b"POST https://moderator.example/counter";
-    let challenge = moderator.presentation_challenge(2, 1, binding, 0)?;
-    let pending = client.present(credential, &challenge)?;
-    // A browser must persist this AND the original HTTP request before sending.
+    let challenge = moderator.challenge(2, 1, binding, 0)?;
+    let pending = credential.present(&challenge)?;
+    // A client must persist this AND the original HTTP request before sending.
     let stored = pending.to_storage_bytes();
     let result = moderator.process(
         &store,
@@ -87,15 +56,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         2,
         1,
         binding,
-        UpdatePolicy::ReturnCredits(1),
+        UpdatePolicy::Refund(1),
         0,
     )?;
-    assert!(matches!(result, PresentationOutcome::Accepted(_)));
+    assert!(matches!(result, PresentationOutcome::Accepted(Some(_))));
     // Perform the protected operation only for Accepted.
 
     // Simulate a lost response. Recovery succeeds even after challenge expiry.
-    let pending =
-        guac::PendingPresentation::from_storage_bytes(&stored, moderator.configuration())?;
+    let pending = PendingPresentation::from_storage_bytes(&stored, moderator.configuration())?;
     let recovered = moderator.process(
         &store,
         pending.presentation(),
@@ -105,10 +73,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         UpdatePolicy::Consume,
         59,
     )?;
-    assert!(matches!(recovered, PresentationOutcome::Recovered(_)));
-    match pending.finish(recovered.update())? {
+    assert!(matches!(recovered, PresentationOutcome::Recovered(Some(_))));
+    let update = recovered.update().ok_or("missing settled update")?;
+    let CredentialOutcome::Replaced(credential) = pending.finalize(update)? else {
+        return Err("expected replacement credential".into());
+    };
+    println!(
+        "balance after immediate settlement: {}",
+        credential.balance()
+    );
+
+    // Second presentation: 2-stage Verifier + delayed hold / finalize_held.
+    let binding2 = b"POST https://moderator.example/upload";
+    let challenge2 = verifier.challenge(3, 1, binding2, 60)?;
+    let pending2 = credential.present(&challenge2)?;
+    let handle = pending2.recovery_handle();
+
+    // Public verification does not need the Moderator's UOV secret key.
+    let verified = verifier.verify(pending2.presentation(), 3, 1, binding2, 60)?;
+    assert_eq!(verified.recovery_handle(), handle);
+
+    // Hold the presentation while the protected operation runs.
+    let held = moderator.hold(&store, pending2.presentation(), 3, 1, binding2, 60)?;
+    assert!(matches!(held, PresentationOutcome::Accepted(None)));
+    assert_eq!(moderator.recover(&store, &handle, 65)?, None);
+
+    // Operation succeeded; finalize with a 2-credit refund (net spend 1).
+    let final_update = moderator.finalize_held(&store, &handle, UpdatePolicy::Refund(2), 65)?;
+    assert_eq!(
+        moderator.recover(&store, &handle, 70)?,
+        Some(final_update.clone())
+    );
+    match pending2.finalize(&final_update)? {
         CredentialOutcome::Replaced(credential) => {
-            println!("remaining credits: {}", credential.balance())
+            println!(
+                "remaining credits after delayed settle: {}",
+                credential.balance()
+            )
         }
         CredentialOutcome::Consumed => println!("credential consumed"),
     }

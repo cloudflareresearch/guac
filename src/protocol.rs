@@ -1,19 +1,25 @@
 //! MOLE payloads. [`crate::http`] carries them over HTTP.
 //!
 //! HTTP carries type-specific payloads without outer type or length wrappers;
-//! the type travels in the parameter name or media type. Challenge digests
-//! still cover the canonical `type || vector(payload)` encodings (MOLE
-//! protocols, Message Types), so transcripts are unchanged.
+//! the type travels in the media type or header. Challenge digests still cover
+//! the canonical `type || vector(payload)` encodings.
 
-use std::num::NonZeroU16;
+use core::convert::Infallible;
 
+use rand_core::{TryCryptoRng, TryRng};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::Error;
 
-pub(crate) const NO_ENDORSEMENT: u16 = 1;
-pub(crate) const EC_IHAT: u16 = 2;
-pub(crate) const ACT: u16 = 1;
+/// Nullifier identifying one endorsement presentation within a Moderator scope.
+pub type EndorsementNullifier = vole_mole::ihat::Nullifier;
+/// Nullifier identifying one credential spend within a Moderator key and context.
+pub type CredentialNullifier = vole_mole::act::Nullifier;
+
+pub const NO_ENDORSEMENT: u16 = 0x0001;
+pub const VOLE_IHAT: u16 = 0x7014;
+pub const VOLE_ACT: u16 = 0x7015;
 /// Local input limit, checked before copying message payloads.
 pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
@@ -42,7 +48,7 @@ pub(crate) fn put_vector(out: &mut Vec<u8>, value: &[u8]) {
 }
 
 /// SHA-256 of the canonical `type || vector(payload)` challenge encoding.
-fn canonical_digest(kind: u16, payload: &[u8]) -> [u8; 32] {
+pub(crate) fn canonical_digest(kind: u16, payload: &[u8]) -> [u8; 32] {
     let mut out = kind.to_be_bytes().to_vec();
     put_vector(&mut out, payload);
     digest(&out)
@@ -58,6 +64,50 @@ pub(crate) fn check_type(value: u16, supported: &[u16]) -> Result<u16, Error> {
     }
     Ok(value)
 }
+
+/// Pre-filled CSPRNG buffer so `vole_mole` calls never panic on entropy failure.
+///
+/// Each `vole_mole` operation draws at most 32 bytes; 64 bytes gives headroom.
+pub(crate) struct SeedRng {
+    buf: Zeroizing<[u8; 64]>,
+    offset: usize,
+}
+
+impl SeedRng {
+    pub(crate) fn new() -> Result<Self, Error> {
+        let mut buf = Zeroizing::new([0u8; 64]);
+        getrandom::fill(&mut *buf).map_err(|_| Error::Entropy)?;
+        Ok(Self { buf, offset: 0 })
+    }
+}
+
+impl TryRng for SeedRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0u8; 4];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0u8; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let available = self.buf.len().saturating_sub(self.offset);
+        debug_assert!(dst.len() <= available, "SeedRng capacity exceeded");
+        let n = dst.len().min(available);
+        dst[..n].copy_from_slice(&self.buf[self.offset..self.offset + n]);
+        dst[n..].fill(0);
+        self.offset += n;
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for SeedRng {}
 
 fn bounded(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     if bytes.len() > MAX_MESSAGE_BYTES {
@@ -76,8 +126,8 @@ impl<'a> Reader<'a> {
         Ok(Self(bytes))
     }
 
-    /// Trusted local storage: unbounded, since batches of states and long
-    /// epochs exceed the network cap.
+    /// Trusted local storage: unbounded, since long epochs or stored states
+    /// may exceed the network cap.
     pub(crate) fn trusted(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
@@ -107,10 +157,6 @@ impl<'a> Reader<'a> {
             return Err(Error::Malformed);
         }
         self.take(usize::try_from(length).map_err(|_| Error::Malformed)?)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub(crate) fn rest(&mut self) -> &'a [u8] {
@@ -152,64 +198,16 @@ macro_rules! payload {
 
 payload!(
     EndorsementRequest,
-    "An EC-IHAT (0x0002) grant request body: `GrantRequest`, then `GrantChallenges`."
+    "A VOLE-IHAT (0x7014) 1-RTT endorsement issuance request body."
 );
 payload!(
     EndorsementResponse,
-    "An EC-IHAT (0x0002) grant response body: `GrantCommitments`, then `GrantResponses`."
+    "A VOLE-IHAT (0x7014) 1-RTT endorsement issuance response body."
 );
-
-/// What a grant request asks for (MOLE protocols, EC-IHAT grant).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantRequest {
-    /// Opens a batch of at most this many Endorsements.
-    Open(NonZeroU16),
-    /// Answers the batch this session identifier names.
-    Continue([u8; 32]),
-}
-
-impl EndorsementRequest {
-    /// Errors: `Malformed` for a zero count or a body of neither shape.
-    pub fn grant(&self) -> Result<GrantRequest, Error> {
-        let mut reader = Reader::new(&self.body)?;
-        if self.body.len() == 2 {
-            let count = u16::from_be_bytes(reader.array()?);
-            return NonZeroU16::new(count)
-                .map(GrantRequest::Open)
-                .ok_or(Error::Malformed);
-        }
-        Ok(GrantRequest::Continue(reader.array()?))
-    }
-}
-
-/// Length of a draft `CommitMessage`: `Element A || Element C`.
-pub(crate) const COMMITMENT_LENGTH: usize = 2 * ec_ihat::backend::POINT_LENGTH;
-/// Length of a draft `ChallengeMessage`: `Scalar challenge`.
-pub(crate) const CHALLENGE_LENGTH: usize = ec_ihat::backend::SCALAR_LENGTH;
-/// Length of a `ResponseMessage`: `Scalar s || Scalar y || Scalar t`.
-pub(crate) const RESPONSE_LENGTH: usize = 3 * ec_ihat::backend::SCALAR_LENGTH;
-
-/// Largest batch whose `GrantResponses`, the biggest grant message, fits
-/// `MAX_MESSAGE_BYTES`. Anchors grant at most this many.
-pub const MAX_GRANT_COUNT: NonZeroU16 =
-    match NonZeroU16::new(((MAX_MESSAGE_BYTES - VECTOR_PREFIX) / RESPONSE_LENGTH) as u16) {
-        Some(count) => count,
-        None => panic!("MAX_MESSAGE_BYTES fits a response"),
-    };
-
-/// Splits a vector of fixed-size items, requiring one to `u16::MAX` items.
-pub(crate) fn batch(bytes: &[u8], size: usize) -> Result<Vec<&[u8]>, Error> {
-    let items: Vec<&[u8]> = bytes.chunks(size).collect();
-    if items.is_empty() || items.len() > usize::from(u16::MAX) || !bytes.len().is_multiple_of(size)
-    {
-        return Err(Error::Malformed);
-    }
-    Ok(items)
-}
-payload!(CredentialResponse, "An ACT IssuanceResponse.");
+payload!(CredentialResponse, "A VOLE-ACT (0x7015) issuance response.");
 payload!(
     CredentialPresentation,
-    "An ACT PresentationAndUpdate: `key_id || SpendMessage`."
+    "A VOLE-ACT (0x7015) presentation: `key_id (32B) || spend_request`."
 );
 
 impl CredentialPresentation {
@@ -220,8 +218,64 @@ impl CredentialPresentation {
     }
 }
 
-/// A Redemption and an ACT IssuanceRequest, carried together as `redeem-E`
-/// and `credential-request-0001`.
+/// A Moderator's redemption challenge for 2-RTT credential issuance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedemptionChallenge {
+    pub(crate) endorsement_type: u16,
+    pub(crate) redemption_context: [u8; 32],
+}
+
+impl RedemptionChallenge {
+    pub fn from_parts(endorsement_type: u16, payload: &[u8]) -> Result<Self, Error> {
+        let endorsement_type = check_type(endorsement_type, &[NO_ENDORSEMENT, VOLE_IHAT])?;
+        let redemption_context: [u8; 32] = payload.try_into().map_err(|_| Error::Malformed)?;
+        Ok(Self {
+            endorsement_type,
+            redemption_context,
+        })
+    }
+
+    pub fn endorsement_type(&self) -> u16 {
+        self.endorsement_type
+    }
+
+    pub fn payload(&self) -> &[u8; 32] {
+        &self.redemption_context
+    }
+
+    /// Binary wire encoding: `endorsement_type (u16be) || redemption_context (32B)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(34);
+        out.extend_from_slice(&self.endorsement_type.to_be_bytes());
+        out.extend_from_slice(&self.redemption_context);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes)?;
+        let endorsement_type = u16::from_be_bytes(reader.array()?);
+        let payload = reader.take(32)?;
+        reader.finish()?;
+        Self::from_parts(endorsement_type, payload)
+    }
+}
+
+/// Challenge digest binding both a Moderator's fresh `RedemptionChallenge`
+/// and the accompanying VOLE-ACT issuance payload.
+pub(crate) fn redemption_challenge_digest(
+    challenge: &RedemptionChallenge,
+    issuance: &[u8],
+) -> [u8; 32] {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&canonical_digest(
+        challenge.endorsement_type,
+        &challenge.redemption_context,
+    ));
+    out.extend_from_slice(&canonical_digest(VOLE_ACT, issuance));
+    digest(&out)
+}
+
+/// An endorsement redemption and VOLE-ACT issuance request carried together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRequest {
     pub(crate) endorsement_type: u16,
@@ -235,8 +289,8 @@ impl CredentialRequest {
         redemption: &[u8],
         issuance: &[u8],
     ) -> Result<Self, Error> {
-        let endorsement_type = check_type(endorsement_type, &[NO_ENDORSEMENT, EC_IHAT])?;
-        if endorsement_type == NO_ENDORSEMENT && !redemption.is_empty() {
+        let endorsement_type = check_type(endorsement_type, &[NO_ENDORSEMENT, VOLE_IHAT])?;
+        if (endorsement_type == NO_ENDORSEMENT) != redemption.is_empty() {
             return Err(Error::Malformed);
         }
         Ok(Self {
@@ -249,94 +303,112 @@ impl CredentialRequest {
     pub fn endorsement_type(&self) -> u16 {
         self.endorsement_type
     }
-    /// Empty for endorsement type 0x0001.
+
+    /// Empty for `NO_ENDORSEMENT` (0x0001).
     pub fn redemption(&self) -> &[u8] {
         &self.redemption
     }
+
     pub fn issuance(&self) -> &[u8] {
         &self.issuance
     }
-}
 
-/// An unpredictable Moderator-issued redemption challenge (`redeem-E`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModeratorChallenge {
-    pub(crate) endorsement_type: u16,
-    pub(crate) redemption_context: [u8; 32],
-}
-
-impl ModeratorChallenge {
-    /// `payload` is the 32-byte RedemptionChallenge.
-    pub fn from_parts(endorsement_type: u16, payload: &[u8]) -> Result<Self, Error> {
-        Ok(Self {
-            endorsement_type: check_type(endorsement_type, &[NO_ENDORSEMENT, EC_IHAT])?,
-            redemption_context: payload.try_into().map_err(|_| Error::Malformed)?,
-        })
+    /// Binary wire encoding: `endorsement_type (u16be) || vector(redemption) || vector(issuance)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(2 + 2 * VECTOR_PREFIX + self.redemption.len() + self.issuance.len());
+        out.extend_from_slice(&self.endorsement_type.to_be_bytes());
+        put_vector(&mut out, &self.redemption);
+        put_vector(&mut out, &self.issuance);
+        out
     }
 
-    pub fn endorsement_type(&self) -> u16 {
-        self.endorsement_type
-    }
-    pub fn payload(&self) -> &[u8; 32] {
-        &self.redemption_context
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes)?;
+        let endorsement_type = u16::from_be_bytes(reader.array()?);
+        let redemption = reader.vector()?;
+        let issuance = reader.vector()?;
+        reader.finish()?;
+        Self::from_parts(endorsement_type, redemption, issuance)
     }
 
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        canonical_digest(self.endorsement_type, &self.redemption_context)
+    /// Challenge digest binding the endorsement redemption to both the
+    /// Moderator's fresh `RedemptionChallenge` and the ACT issuance payload.
+    pub(crate) fn challenge_digest(&self, challenge: &RedemptionChallenge) -> [u8; 32] {
+        redemption_challenge_digest(challenge, &self.issuance)
     }
 }
 
-/// An ACT Challenge (`challenge-0001`): credit amounts and the contexts a
-/// presentation must answer.
+/// A VOLE-ACT challenge: credit amounts and contexts a presentation must answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialChallenge {
-    pub(crate) cost: u64,
-    pub(crate) allowance: u64,
+    pub(crate) spend: u64,
+    pub(crate) max_top_up: u64,
     pub(crate) context: Vec<u8>,
-    pub(crate) request_context: Vec<u8>,
+    pub(crate) spend_context: Vec<u8>,
 }
 
 impl CredentialChallenge {
-    pub fn cost(&self) -> u64 {
-        self.cost
+    pub fn new(
+        spend: u64,
+        max_top_up: u64,
+        context: Vec<u8>,
+        spend_context: Vec<u8>,
+    ) -> Result<Self, Error> {
+        if context.len() > usize::from(u16::MAX) - 1 || spend_context.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::Malformed);
+        }
+        Ok(Self {
+            spend,
+            max_top_up,
+            context,
+            spend_context,
+        })
     }
-    pub fn allowance(&self) -> u64 {
-        self.allowance
+
+    pub fn spend(&self) -> u64 {
+        self.spend
+    }
+
+    pub fn max_top_up(&self) -> u64 {
+        self.max_top_up
+    }
+
+    pub fn context(&self) -> &[u8] {
+        &self.context
+    }
+
+    pub fn spend_context(&self) -> &[u8] {
+        &self.spend_context
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut body = self.cost.to_be_bytes().to_vec();
-        body.extend_from_slice(&self.allowance.to_be_bytes());
+        let mut body = Vec::with_capacity(
+            16 + 2 * VECTOR_PREFIX + self.context.len() + self.spend_context.len(),
+        );
+        body.extend_from_slice(&self.spend.to_be_bytes());
+        body.extend_from_slice(&self.max_top_up.to_be_bytes());
         put_vector(&mut body, &self.context);
-        put_vector(&mut body, &self.request_context);
+        put_vector(&mut body, &self.spend_context);
         body
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut body = Reader::new(bytes)?;
-        let cost = u64::from_be_bytes(body.array()?);
-        let allowance = u64::from_be_bytes(body.array()?);
+        let spend = u64::from_be_bytes(body.array()?);
+        let max_top_up = u64::from_be_bytes(body.array()?);
         let context = body.vector()?.to_vec();
-        let request_context = body.vector()?.to_vec();
+        let spend_context = body.vector()?.to_vec();
         body.finish()?;
-        if context.len() > usize::from(u16::MAX) - 1 {
-            return Err(Error::Malformed);
-        }
-        Ok(Self {
-            cost,
-            allowance,
-            context,
-            request_context,
-        })
+        Self::new(spend, max_top_up, context, spend_context)
     }
 
     pub(crate) fn digest(&self) -> [u8; 32] {
-        canonical_digest(ACT, &self.to_bytes())
+        canonical_digest(VOLE_ACT, &self.to_bytes())
     }
 }
 
-/// An ACT Update: a refund, or empty for a recorded NoUpdate, which ends the
-/// credential chain. A missing `Mole-Credential` field is not an update.
+/// A VOLE-ACT update: a refund response, or empty for explicit consumption (`NoUpdate`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialUpdate {
     pub(crate) response: Option<Vec<u8>>,
@@ -347,37 +419,55 @@ impl CredentialUpdate {
         self.response.clone().unwrap_or_default()
     }
 
-    /// Empty bytes are explicit consumption.
+    /// Empty bytes represent explicit consumption (`NoUpdate`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let bytes = bounded(bytes)?;
         Ok(Self {
             response: (!bytes.is_empty()).then_some(bytes),
         })
     }
+
+    pub fn is_consumed(&self) -> bool {
+        self.response.is_none()
+    }
 }
 
-/// ACT recovery handle: `key_id || nullifier || SHA-256(PresentationAndUpdate)`.
-///
-/// Sent as `recovery-0001` to the Redeem & Issue endpoint, it recovers a
-/// recorded update without another protected operation attempt.
+/// VOLE-ACT recovery handle: `key_id (32B) || nullifier (24B) || SHA-256(presentation) (32B)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryHandle {
     pub(crate) key_id: [u8; 32],
-    pub(crate) nullifier: [u8; 32],
+    pub(crate) nullifier: CredentialNullifier,
     pub(crate) digest: [u8; 32],
 }
 
 impl RecoveryHandle {
+    pub fn new(key_id: [u8; 32], nullifier: CredentialNullifier, digest: [u8; 32]) -> Self {
+        Self {
+            key_id,
+            nullifier,
+            digest,
+        }
+    }
+
     pub fn key_id(&self) -> [u8; 32] {
         self.key_id
     }
+
     /// The replay-store key of the presentation's record.
-    pub fn nullifier(&self) -> [u8; 32] {
+    pub fn nullifier(&self) -> CredentialNullifier {
         self.nullifier
     }
 
+    pub fn presentation_digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        [self.key_id, self.nullifier, self.digest].concat()
+        let mut out = Vec::with_capacity(32 + vole_mole::act::NF_BYTES + 32);
+        out.extend_from_slice(&self.key_id);
+        out.extend_from_slice(&self.nullifier);
+        out.extend_from_slice(&self.digest);
+        out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {

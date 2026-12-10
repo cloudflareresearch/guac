@@ -1,15 +1,16 @@
 # Vectors
 
-`transcripts.json` contains captured MOLE exchanges and synthetic test secrets.
-Bytes are hex; credit amounts and times are decimal strings. Challenges are
-authenticated under `moderator_secret`: the redemption challenge expires at 130,
-and the presentation challenge binds `operation-1` in the window containing 100.
-The `*_raw` fields contain ACT's secret state/credential encodings for consumers
-that do not implement guac's local storage envelope. Protocol message fields
-hold raw type-specific payloads as HTTP carries them, without outer wrappers;
-`redemption_challenge` and `issuance_request` are the complete
-`WWW-Authenticate` and `Authorization` field values. An empty `update` is a
-recorded NoUpdate.
+`transcripts.json` contains captured MOLE v2 (VOLE-IHAT `0x7014` and VOLE-ACT
+`0x7015`) exchanges and synthetic test secrets. Bytes are hex; credit amounts
+and times are decimal strings. The redemption challenge and presentation
+challenge are authenticated under `moderator_secret` in the window containing
+100 (the presentation challenge binds `operation-1`). The `*_raw` fields
+contain `vole-mole` ACT secret state/credential encodings for consumers that do
+not implement guac's `GUAC\x03` local storage envelope.
+`spend_challenge_header` holds the complete `Mole-Spend-Challenge` header
+value; `redemption_challenge`, `issuance_request`, `presentation_challenge`,
+`presentation`, and `update` hold binary wire bytes. An empty `update` is a
+recorded `NoUpdate` (`UpdatePolicy::Consume`).
 
 Generate new transcripts explicitly:
 
@@ -18,9 +19,7 @@ cargo run --example generate_vectors
 ```
 
 Outputs change because upstream operations use OS randomness. The corpus records
-the draft revision and crypto revisions. Tests consume checked-in transcripts rather
-than regenerating expected results. EC-IHAT grant messages can be parsed, but
-grant finalization is covered by the real Anchor smoke check, which persists and
-restores client and server state. The corpus omits those secret continuations.
+the draft and `vole-mole-rs` revision. Tests consume checked-in transcripts
+rather than regenerating expected results.
 
 `tests/encoding.rs` also checks hand-written encodings independently of generation.
