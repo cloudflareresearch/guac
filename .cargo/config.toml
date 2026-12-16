@@ -1,4 +1,7 @@
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
 [target.wasm32-unknown-emscripten]
 runner = "node"
-# P-256 precomputed table initialization exceeds Emscripten's 64 KiB default.
-rustflags = ["-C", "link-arg=-sSTACK_SIZE=8388608"]
+# UOV key expansion and VOLEitH stack frames exceed Emscripten's 64 KiB default.
+rustflags = ["-C", "link-arg=-sSTACK_SIZE=8388608", "-C", "target-feature=+simd128"]

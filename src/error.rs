@@ -33,23 +33,29 @@ pub enum Error {
 
 // Upstream variants that need distinct caller action keep their own variant;
 // the rest are cryptographic failures carried as text.
-impl From<ec_ihat::Error> for Error {
-    fn from(error: ec_ihat::Error) -> Self {
+impl From<vole_mole::ihat::Error> for Error {
+    fn from(error: vole_mole::ihat::Error) -> Self {
         match error {
-            ec_ihat::Error::Deserialize => Self::Malformed,
-            ec_ihat::Error::Entropy => Self::Entropy,
-            error => Self::Endorsement(error.to_string()),
+            vole_mole::ihat::Error::ShowIndexOutOfRange => Self::Replay,
+            vole_mole::ihat::Error::InvalidAnchorSet => Self::Configuration("invalid Anchor set"),
+            vole_mole::ihat::Error::ZeroMaxShows => {
+                Self::Configuration("invalid presentation limit")
+            }
+            vole_mole::ihat::Error::InvalidEncoding => Self::Malformed,
+            other => Self::Endorsement(other.to_string()),
         }
     }
 }
 
-impl From<act::Error> for Error {
-    fn from(error: act::Error) -> Self {
+impl From<vole_mole::act::Error> for Error {
+    fn from(error: vole_mole::act::Error) -> Self {
         match error {
-            act::Error::Deserialize => Self::Malformed,
-            act::Error::Amount => Self::Amount,
-            act::Error::Entropy => Self::Entropy,
-            error => Self::Credential(error.to_string()),
+            vole_mole::act::Error::InsufficientBalance | vole_mole::act::Error::ChangeOverflow => {
+                Self::Amount
+            }
+            vole_mole::act::Error::WrongModerator => Self::Mismatch,
+            vole_mole::act::Error::InvalidEncoding => Self::Malformed,
+            other => Self::Credential(other.to_string()),
         }
     }
 }
