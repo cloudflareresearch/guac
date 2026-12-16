@@ -12,7 +12,6 @@ mod store;
 use std::{
     ffi::OsString,
     io::{BufRead, IsTerminal, Write},
-    num::NonZeroU16,
     process::ExitCode,
 };
 
@@ -125,15 +124,12 @@ enum EndorsementCommand {
         /// Print the approval URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
-        /// Endorsements to ask for; the Anchor may grant fewer.
-        #[arg(long, default_value_t = NonZeroU16::MIN)]
-        count: NonZeroU16,
     },
     List,
     Show {
         id: String,
     },
-    /// Delete an unused endorsement.
+    /// Delete a saved endorsement.
     Remove {
         id: String,
         #[arg(short, long)]
@@ -225,6 +221,38 @@ pub fn held(id: &str, error: anyhow::Error) -> anyhow::Error {
         "{error:#}\nhint: `{id}` is still pending; `guac pending retry {id}` resends it unchanged, for a presentation `guac pending recover {id}` fetches its recorded result without resending (both time-limited), `guac pending forget {id}` discards it"
     ))
     .into()
+}
+
+/// Failure of a pending exchange step.
+pub enum ExchangeError {
+    /// Terminal protocol rejection; the pending row was discarded.
+    Discarded(anyhow::Error),
+    /// Retryable or unexpected error; the pending row stays held (exit 75).
+    Held(anyhow::Error),
+}
+
+/// Only explicitly terminal MOLE protocol rejections discard pending state.
+/// Transient responses such as 408, 429, 409, and 5xx preserve it for retry.
+pub fn is_terminal_rejection(status: u16) -> bool {
+    matches!(status, 400 | 415 | 422)
+}
+
+/// Discards pending row `id`, propagating any storage failure as `Held`.
+pub fn discard_pending(store: &mut Store, id: &str, error: anyhow::Error) -> ExchangeError {
+    match store.transition(Some(Take::Pending(id)), None) {
+        Ok(()) => ExchangeError::Discarded(error),
+        Err(store_err) => ExchangeError::Held(error.context(format!(
+            "also failed to discard pending exchange `{id}`: {store_err:#}"
+        ))),
+    }
+}
+
+pub fn unwrap_exchange<T>(id: &str, result: std::result::Result<T, ExchangeError>) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ExchangeError::Discarded(e)) => Err(e),
+        Err(ExchangeError::Held(e)) => Err(held(id, e)),
+    }
 }
 
 /// Human messages on stderr; data on stdout.
@@ -319,7 +347,7 @@ fn pending_json(row: &store::PendingRow) -> Value {
     let mut value =
         json!({ "id": row.id, "kind": row.record.kind(), "created_at": row.created_at });
     match &row.record {
-        Pending::Grant { anchor, .. } => value["anchor"] = json!(anchor),
+        Pending::Endorsement { anchor, .. } => value["anchor"] = json!(anchor),
         Pending::Issuance {
             credential,
             moderator,
@@ -435,26 +463,19 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
         Command::Anchor(command) => remote(&store, Kind::Anchor, command, out)?,
         Command::Moderator(command) => remote(&store, Kind::Moderator, command, out)?,
         Command::Endorsement(command) => match command {
-            EndorsementCommand::Request {
-                anchor,
-                no_browser,
-                count,
-            } => {
+            EndorsementCommand::Request { anchor, no_browser } => {
                 let saved: AnchorDirectory = store.remote(Kind::Anchor, &anchor)?;
                 let directory = remote::fetch_anchor(&saved.url, saved.access)?;
                 store.put_remote(Kind::Anchor, &anchor, &directory, true)?;
                 let options = grant::Options {
                     open_browser: !no_browser,
                     interactive: !cli.no_input,
-                    count,
                 };
-                let ids = grant::request(&mut store, &anchor, directory, &options, out)?;
-                out.data(json!({ "ids": ids, "anchor": anchor }), || ids.join("\n"));
-                if let Some(id) = ids.first() {
-                    out.progress(&format!(
-                        "hint: run `guac credential issue --moderator <name> --endorsement {id}`"
-                    ));
-                }
+                let id = grant::request(&mut store, &anchor, directory, &options, out)?;
+                out.data(json!({ "id": id, "anchor": anchor }), || id.clone());
+                out.progress(&format!(
+                    "hint: run `guac credential issue --moderator <name> --endorsement {id}`"
+                ));
             }
             EndorsementCommand::List => {
                 let rows = store.endorsements()?;
@@ -465,18 +486,29 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             }
             EndorsementCommand::Show { id } => {
                 let e = store.endorsement(&id)?;
+                let key_id = http::encode(&e.directory.anchor.config()?.key_id());
                 out.data(
-                    json!({ "id": e.id, "anchor": e.anchor, "created_at": e.created_at, "anchor_key": http::encode(&e.directory.anchor.key) }),
-                    || format!("id: {}\nanchor: {}\ncreated: {}\nanchor key: {}", e.id, e.anchor, age(e.created_at), http::encode(&e.directory.anchor.key)),
+                    json!({
+                        "id": e.id,
+                        "anchor": e.anchor,
+                        "created_at": e.created_at,
+                        "anchor_key_id": key_id,
+                        "anchor_key": http::encode(&e.directory.anchor.key),
+                    }),
+                    || {
+                        format!(
+                            "id: {}\nanchor: {}\ncreated: {}\nanchor key id: {}",
+                            e.id,
+                            e.anchor,
+                            age(e.created_at),
+                            key_id
+                        )
+                    },
                 );
             }
             EndorsementCommand::Remove { id, force } => {
                 let e = store.endorsement(&id)?;
-                confirm(
-                    &format!("Delete unused endorsement `{id}`?"),
-                    force,
-                    cli.no_input,
-                )?;
+                confirm(&format!("Delete endorsement `{id}`?"), force, cli.no_input)?;
                 store.transition(Some(Take::Endorsement(&e)), None)?;
                 out.progress(&format!("Deleted `{id}`."));
             }
@@ -587,17 +619,17 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             PendingCommand::Retry { id } => {
                 let row = store.pending(&id)?;
                 match row.record {
-                    Pending::Grant { .. } => {
-                        let ids = grant::finish(&mut store, &id)?;
-                        out.data(json!({ "ids": ids }), || ids.join("\n"));
+                    Pending::Endorsement { .. } => {
+                        let id = grant::finish(&mut store, &row)?;
+                        out.data(json!({ "id": id }), || id.clone());
                     }
                     Pending::Issuance { .. } => {
-                        let c = issue::finish(&mut store, &id)?;
+                        let c = issue::finish(&mut store, &row)?;
                         out.data(json!({ "name": c.name, "balance": c.balance }), || {
                             format!("{}: {} credits", c.name, c.balance)
                         });
                     }
-                    Pending::Presentation { .. } => return curl::send(&mut store, &id, out),
+                    Pending::Presentation { .. } => return curl::send(&mut store, row, out),
                 }
             }
             PendingCommand::Recover { id } => {
@@ -607,7 +639,7 @@ fn run(cli: Cli, out: &Output) -> Result<ExitCode> {
             PendingCommand::Forget { id, force } => {
                 let row = store.pending(&id)?;
                 let loss = match &row.record {
-                    Pending::Grant { .. } => "the grant in progress".to_owned(),
+                    Pending::Endorsement { .. } => "the endorsement request in progress".to_owned(),
                     Pending::Issuance { credential, .. } => {
                         format!("the redeemed endorsement for `{credential}`")
                     }

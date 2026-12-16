@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     curl::SavedRequest,
-    remote::{AnchorDirectory, ModeratorDirectory},
+    remote::{AnchorDirectory, ModeratorDirectory, b64},
 };
 
 pub type Secret = Zeroizing<Vec<u8>>;
@@ -34,41 +34,63 @@ impl Kind {
     }
 }
 
+/// What remains to be sent for a pending presentation exchange.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum PresentationStage {
+    /// Need to POST the presentation to Moderator `/present`.
+    #[default]
+    Present,
+    /// Moderator held the presentation; need to send the Origin request with `receipt`.
+    Origin {
+        #[serde(with = "b64")]
+        receipt: Vec<u8>,
+    },
+    /// Origin completed; need to POST `body` directly to Moderator `/finalize`.
+    Finalize {
+        #[serde(with = "b64")]
+        body: Vec<u8>,
+    },
+}
+
 /// Public parts of an interrupted exchange; its secret is stored beside it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Pending {
-    /// Between the two Anchor exchanges. `request` is the exact second request.
-    Grant {
+    /// 1-RTT Anchor endorsement request in flight.
+    Endorsement {
         anchor: String,
         directory: AnchorDirectory,
-        route: String,
-        /// PKCE verifier binding a browser-approved grant session.
-        verifier: Option<String>,
+        /// Optional `Guac-Authorization` header value for browser-approved grants.
+        approval_header: Option<String>,
+        #[serde(with = "b64")]
         request: Vec<u8>,
     },
-    /// Endorsement redeemed; awaiting the issuance response.
+    /// Endorsement presented (or no-endorsement); awaiting `/issue` response.
     Issuance {
         credential: String,
         moderator: String,
         directory: ModeratorDirectory,
-        authorization: String,
+        #[serde(with = "b64")]
+        request: Vec<u8>,
     },
-    /// Credential presented; awaiting the credential update.
+    /// Credential presented; awaiting Moderator settlement and/or Origin response.
     Presentation {
         credential: String,
         moderator: String,
         directory: ModeratorDirectory,
         cost: u64,
-        authorization: String,
-        request: SavedRequest,
+        spend_challenge_header: String,
+        #[serde(default)]
+        stage: PresentationStage,
+        request: Box<SavedRequest>,
     },
 }
 
 impl Pending {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Grant { .. } => "grant",
+            Self::Endorsement { .. } => "endorsement",
             Self::Issuance { .. } => "issuance",
             Self::Presentation { .. } => "presentation",
         }
@@ -77,7 +99,7 @@ impl Pending {
     /// The credential name this exchange will produce or replace.
     pub fn credential(&self) -> Option<&str> {
         match self {
-            Self::Grant { .. } => None,
+            Self::Endorsement { .. } => None,
             Self::Issuance { credential, .. } | Self::Presentation { credential, .. } => {
                 Some(credential)
             }
@@ -86,7 +108,7 @@ impl Pending {
 
     pub fn subject(&self) -> &str {
         match self {
-            Self::Grant { anchor, .. } => anchor,
+            Self::Endorsement { anchor, .. } => anchor,
             Self::Issuance { credential, .. } | Self::Presentation { credential, .. } => credential,
         }
     }
@@ -116,16 +138,18 @@ pub struct PendingRow {
     pub created_at: i64,
 }
 
-/// The state a transition consumes. Secrets must match what was loaded.
+/// The state a transition consumes or updates. Secrets must match what was loaded.
 pub enum Take<'a> {
     Endorsement(&'a Endorsement),
+    /// Updates a multi-use endorsement's secret bytes in place (advancing its show counter).
+    AdvanceEndorsement(&'a Endorsement, &'a [u8]),
     Credential(&'a Credential),
     Pending(&'a str),
 }
 
 /// The state a transition produces.
 pub enum Put<'a> {
-    Endorsements(&'a [Endorsement]),
+    Endorsement(&'a Endorsement),
     Credential(&'a Credential),
     Pending(&'a PendingRow),
 }
@@ -168,7 +192,7 @@ impl Store {
         builder
             .create(&home)
             .with_context(|| format!("cannot create {}", home.display()))?;
-        let path = home.join("guac.sqlite3");
+        let path = home.join("guac-v2.sqlite3");
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(
             std::fs::OpenOptions::new().append(true).create(true),
@@ -423,6 +447,10 @@ impl Store {
                 "DELETE FROM endorsements WHERE id = ?1 AND secret = ?2",
                 params![e.id, e.secret.as_slice()],
             )?,
+            Some(Take::AdvanceEndorsement(e, updated_secret)) => tx.execute(
+                "UPDATE endorsements SET secret = ?3 WHERE id = ?1 AND secret = ?2",
+                params![e.id, e.secret.as_slice(), updated_secret],
+            )?,
             Some(Take::Credential(c)) => tx.execute(
                 "DELETE FROM credentials WHERE name = ?1 AND secret = ?2",
                 params![c.name, c.secret.as_slice()],
@@ -445,19 +473,17 @@ impl Store {
         };
         match put {
             None => {}
-            Some(Put::Endorsements(endorsements)) => {
-                for e in endorsements {
-                    tx.execute(
-                        "INSERT INTO endorsements VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            e.id,
-                            e.anchor,
-                            json(&e.directory)?,
-                            e.secret.as_slice(),
-                            e.created_at
-                        ],
-                    )?;
-                }
+            Some(Put::Endorsement(e)) => {
+                tx.execute(
+                    "INSERT INTO endorsements VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        e.id,
+                        e.anchor,
+                        json(&e.directory)?,
+                        e.secret.as_slice(),
+                        e.created_at
+                    ],
+                )?;
             }
             Some(Put::Credential(c)) => {
                 if name_used(&c.name)? {
@@ -497,6 +523,26 @@ impl Store {
             }
         }
         tx.commit().context("cannot commit local state")?;
+        Ok(())
+    }
+
+    pub fn update_pending_record(
+        &mut self,
+        id: &str,
+        expected: &Pending,
+        record: &Pending,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE pending SET record = ?3 WHERE id = ?1 AND record = ?2",
+            params![id, json(expected)?, json(record)?],
+        )? != 1
+        {
+            bail!("pending exchange `{id}` changed concurrently");
+        }
+        tx.commit().context("cannot update pending state")?;
         Ok(())
     }
 
