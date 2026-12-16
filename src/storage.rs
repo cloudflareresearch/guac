@@ -1,64 +1,127 @@
-//! Replay records for one Moderator key and credential context, and Anchor
-//! grant sessions.
+//! Replay records for one Moderator key and credential context.
 //!
 //! Records are independent, so a store can shard them by identifier across
-//! any number of atomic partitions: only insert-if-absent and take must be
-//! atomic.
+//! any number of atomic partitions: only insert-if-absent and conditional
+//! settlement must be atomic.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
-};
+use std::{collections::HashMap, fmt, sync::Mutex};
 
 use zeroize::Zeroizing;
 
 use crate::{
     Error,
     protocol::{
-        ACT, CredentialPresentation, CredentialUpdate, Reader, RecoveryHandle, digest, put_vector,
+        CredentialNullifier, CredentialPresentation, CredentialRequest, CredentialResponse,
+        CredentialUpdate, EndorsementNullifier, Reader, RecoveryHandle, VECTOR_PREFIX, digest,
+        put_vector,
     },
 };
 
-/// The committed result of an accepted presentation (MOLE protocols, EC-ACT Spending and Refunds).
+/// The committed result of an accepted endorsement redemption for idempotent
+/// issuance retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresentationRecord {
+pub struct IssuanceRecord {
     pub(crate) digest: [u8; 32],
     pub(crate) expires_at: u64,
-    pub(crate) update: CredentialUpdate,
+    pub(crate) response: CredentialResponse,
 }
 
-impl PresentationRecord {
-    /// Recovery rules: only a byte-identical presentation, while retained.
-    /// Recovery never authorizes another protected operation.
+impl IssuanceRecord {
+    /// Recovery rules: only a byte-identical credential request, while retained.
     pub fn recover(
         &self,
-        presentation: &CredentialPresentation,
+        request: &CredentialRequest,
         now: u64,
-    ) -> Result<CredentialUpdate, Error> {
-        self.recover_digest(digest(&presentation.body), now)
-    }
-
-    /// As `recover`, from a recovery handle. The caller looked the record up
-    /// by `handle.nullifier()`; `Moderator::recover_from` also checks the key.
-    pub(crate) fn recover_handle(
-        &self,
-        handle: &RecoveryHandle,
-        now: u64,
-    ) -> Result<CredentialUpdate, Error> {
-        self.recover_digest(handle.digest, now)
-    }
-
-    fn recover_digest(&self, digest: [u8; 32], now: u64) -> Result<CredentialUpdate, Error> {
-        if self.expires_at > now && self.digest == digest {
-            Ok(self.update.clone())
+    ) -> Result<CredentialResponse, Error> {
+        if self.expires_at > now && self.digest == digest(&request.to_bytes()) {
+            Ok(self.response.clone())
         } else {
             Err(Error::Replay)
         }
     }
 
-    /// The accepted update, released only after the record commits.
-    pub fn update(&self) -> &CredentialUpdate {
-        &self.update
+    pub fn response(&self) -> &CredentialResponse {
+        &self.response
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// Local storage encoding, not a protocol message.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let body = self.response.to_bytes();
+        let mut out = Vec::with_capacity(1 + 32 + 8 + VECTOR_PREFIX + body.len());
+        out.push(1);
+        out.extend_from_slice(&self.digest);
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        put_vector(&mut out, &body);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes)?;
+        if reader.take(1)? != [1] {
+            return Err(Error::Malformed);
+        }
+        let digest = reader.array()?;
+        let expires_at = u64::from_be_bytes(reader.array()?);
+        let response = CredentialResponse::from_bytes(reader.vector()?)?;
+        reader.finish()?;
+        Ok(Self {
+            digest,
+            expires_at,
+            response,
+        })
+    }
+}
+
+/// What a store holds for a redeemed endorsement nullifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Redeemed {
+    /// The issuance response, recoverable until `expires_at`.
+    Retained(IssuanceRecord),
+    /// The response was deleted; the endorsement nullifier stays spent.
+    Expired,
+}
+
+/// The settlement state of an accepted credential presentation.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Settlement {
+    /// Opaque trusted `VerifiedPresentation` bytes awaiting delayed `/finalize`.
+    Held(Zeroizing<Vec<u8>>),
+    /// Finalized update (refund response or explicit consumption).
+    Update(CredentialUpdate),
+}
+
+impl fmt::Debug for Settlement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(_) => f.debug_tuple("Held").finish_non_exhaustive(),
+            Self::Update(update) => f.debug_tuple("Update").field(update).finish(),
+        }
+    }
+}
+
+/// The committed result of an accepted presentation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationRecord {
+    pub(crate) digest: [u8; 32],
+    pub(crate) expires_at: u64,
+    pub(crate) settlement: Settlement,
+}
+
+impl PresentationRecord {
+    pub fn settlement(&self) -> &Settlement {
+        &self.settlement
+    }
+
+    /// The finalized update, or `None` while the presentation is still `Held`.
+    pub fn update(&self) -> Option<&CredentialUpdate> {
+        match &self.settlement {
+            Settlement::Held(_) => None,
+            Settlement::Update(update) => Some(update),
+        }
     }
 
     /// Recovery deadline. After it, stores delete the result, keeping
@@ -67,51 +130,90 @@ impl PresentationRecord {
         self.expires_at
     }
 
-    /// Local storage encoding, not a protocol message.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![2];
+    /// Recovery rules: only a byte-identical presentation, while retained.
+    /// Returns `Ok(None)` if still `Held`, `Ok(Some(update))` if settled.
+    /// Recovery never authorizes another protected operation.
+    pub fn recover(
+        &self,
+        presentation: &CredentialPresentation,
+        now: u64,
+    ) -> Result<Option<CredentialUpdate>, Error> {
+        self.recover_digest(digest(&presentation.body), now)
+    }
+
+    pub(crate) fn recover_handle(
+        &self,
+        handle: &RecoveryHandle,
+        now: u64,
+    ) -> Result<Option<CredentialUpdate>, Error> {
+        self.recover_digest(handle.digest, now)
+    }
+
+    fn recover_digest(
+        &self,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<Option<CredentialUpdate>, Error> {
+        if self.expires_at > now && self.digest == digest {
+            Ok(self.update().cloned())
+        } else {
+            Err(Error::Replay)
+        }
+    }
+
+    /// Local storage encoding (version 3), not a protocol message.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let (tag, payload): (u8, &[u8]) = match &self.settlement {
+            Settlement::Held(bytes) => (0, bytes.as_slice()),
+            Settlement::Update(update) => {
+                let body = update.to_bytes();
+                let mut out = Zeroizing::new(Vec::with_capacity(
+                    1 + 32 + 8 + 1 + VECTOR_PREFIX + body.len(),
+                ));
+                out.push(3);
+                out.extend_from_slice(&self.digest);
+                out.extend_from_slice(&self.expires_at.to_be_bytes());
+                out.push(1);
+                put_vector(&mut out, &body);
+                return out;
+            }
+        };
+        // Preallocate full capacity so `Held` bytes never leave unwiped copies.
+        let mut out = Zeroizing::new(Vec::with_capacity(
+            1 + 32 + 8 + 1 + VECTOR_PREFIX + payload.len(),
+        ));
+        out.push(3);
         out.extend_from_slice(&self.digest);
         out.extend_from_slice(&self.expires_at.to_be_bytes());
-        put_vector(&mut out, &self.update.to_bytes());
+        out.push(tag);
+        put_vector(&mut out, payload);
         out
     }
 
-    /// Also reads version 1 records, written before HTTP carried raw payloads.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(bytes)?;
-        let version = reader.take(1)?[0];
+        if reader.take(1)? != [3] {
+            return Err(Error::Malformed);
+        }
         let digest = reader.array()?;
         let expires_at = u64::from_be_bytes(reader.array()?);
-        let update = match version {
-            2 => CredentialUpdate::from_bytes(reader.vector()?)?,
-            1 => legacy_update(reader.vector()?)?,
+        let tag = reader.take(1)?[0];
+        let payload = reader.vector()?;
+        reader.finish()?;
+        let settlement = match tag {
+            0 => Settlement::Held(Zeroizing::new(payload.to_vec())),
+            1 => Settlement::Update(CredentialUpdate::from_bytes(payload)?),
             _ => return Err(Error::Malformed),
         };
-        reader.finish()?;
         Ok(Self {
             digest,
             expires_at,
-            update,
+            settlement,
         })
     }
 }
 
-/// Version 1 OptionalCredentialUpdate: `0`, or `1 || type || vector(update)`.
-fn legacy_update(bytes: &[u8]) -> Result<CredentialUpdate, Error> {
-    let mut reader = Reader::new(bytes)?;
-    let update = match reader.take(1)? {
-        [0] => Vec::new(),
-        [1] => {
-            reader.protocol(&[ACT])?;
-            reader.vector()?.to_vec()
-        }
-        _ => return Err(Error::Malformed),
-    };
-    reader.finish()?;
-    CredentialUpdate::from_bytes(&update)
-}
-
-/// What a store holds for a spent nullifier.
+/// What a store holds for a spent credential nullifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spent {
     /// The result, recoverable until `expires_at`.
@@ -120,80 +222,91 @@ pub enum Spent {
     Expired,
 }
 
-/// Durable, atomic insert-if-absent over replay identifiers.
+/// Durable, atomic replay store for one Moderator key and credential context.
 ///
 /// All servers accepting one key and credential context must share these
-/// records (MOLE protocols, Security Considerations). Losing them re-admits spent credentials.
-/// Retiring the key or context ends acceptance; inserts racing retirement
-/// must fail.
+/// records. Losing them re-admits spent credentials or endorsements. Retiring
+/// the key or context ends acceptance; inserts racing retirement must fail.
 pub trait Store {
-    /// Returns `false` if `id` was already recorded. Keep the record while the
-    /// endorsement epoch is accepted, independently of credential key or
-    /// context rotation.
-    fn insert_redemption(&self, id: [u8; 32]) -> Result<bool, Error>;
-    /// Inserts `record`, or returns what is already recorded for `nullifier`.
+    fn redemption(&self, id: &EndorsementNullifier) -> Result<Option<Redeemed>, Error>;
+    /// Inserts `record` under `id`, returning `None` on insert or the existing
+    /// record if `id` was already recorded.
+    fn insert_redemption(
+        &self,
+        id: EndorsementNullifier,
+        record: &IssuanceRecord,
+    ) -> Result<Option<Redeemed>, Error>;
+    fn presentation(&self, nullifier: &CredentialNullifier) -> Result<Option<Spent>, Error>;
+    /// Inserts `record` under `nullifier`, returning `None` on insert or the
+    /// existing record if `nullifier` was already recorded.
     fn insert_presentation(
         &self,
-        nullifier: [u8; 32],
+        nullifier: CredentialNullifier,
         record: &PresentationRecord,
     ) -> Result<Option<Spent>, Error>;
-    fn presentation(&self, nullifier: &[u8; 32]) -> Result<Option<Spent>, Error>;
-}
-
-/// What a `GrantStore` held for a grant session when it was taken.
-pub enum GrantClaim {
-    /// The stored continuation, now consumed. Opaque, secret, key/epoch-bound;
-    /// the Anchor zeroizes it after use.
-    Pending(Vec<u8>),
-    /// Taken before.
-    Consumed,
-}
-
-/// Durable, atomic grant sessions for one Anchor key and epoch.
-///
-/// Every server answering the Anchor's grants must share these records. A
-/// session's state must be taken at most once: a second response over the
-/// same nonce state leaks the Anchor key.
-pub trait GrantStore {
-    /// Stores `state` under `session_id`. Returns `false`, storing nothing, if
-    /// the session exists. Records may be deleted after `expires_at`.
-    fn insert_grant(
+    /// Atomically transitions a `Retained` `Settlement::Held` record to
+    /// `Settlement::Update(update.clone())`.
+    ///
+    /// Returns `Ok(None)` when this call won the transition,
+    /// `Ok(Some(Spent::Retained(existing)))` if already settled,
+    /// `Ok(Some(Spent::Expired))` if expired, and `Err(Error::Session)` if missing.
+    fn settle_presentation(
         &self,
-        session_id: [u8; 32],
-        state: &[u8],
-        expires_at: u64,
-    ) -> Result<bool, Error>;
-    /// Atomically replaces a pending record with a consumed tombstone, kept
-    /// until `expires_at`, and returns what was there. `None`: unknown or
-    /// deleted.
-    fn take_grant(&self, session_id: &[u8; 32]) -> Result<Option<GrantClaim>, Error>;
+        nullifier: &CredentialNullifier,
+        update: &CredentialUpdate,
+    ) -> Result<Option<Spent>, Error>;
 }
 
 /// Volatile store for native examples and tests.
 #[derive(Default)]
 pub struct MemoryStore {
-    redemptions: Mutex<HashSet<[u8; 32]>>,
-    presentations: Mutex<HashMap<[u8; 32], PresentationRecord>>,
-    grants: Mutex<HashMap<[u8; 32], GrantState>>,
+    redemptions: Mutex<HashMap<EndorsementNullifier, IssuanceRecord>>,
+    presentations: Mutex<HashMap<CredentialNullifier, PresentationRecord>>,
 }
-
-/// `None` once consumed.
-type GrantState = Option<Zeroizing<Vec<u8>>>;
 
 fn poisoned<T>(_: T) -> Error {
     Error::Storage("poisoned store".into())
 }
 
 // shortcut: never evicts; expired results are unrecoverable through
-// `PresentationRecord::recover`. Durable adapters delete them.
+// `IssuanceRecord::recover` / `PresentationRecord::recover`. Durable adapters delete them.
 impl Store for MemoryStore {
-    fn insert_redemption(&self, id: [u8; 32]) -> Result<bool, Error> {
-        Ok(self.redemptions.lock().map_err(poisoned)?.insert(id))
+    fn redemption(&self, id: &EndorsementNullifier) -> Result<Option<Redeemed>, Error> {
+        Ok(self
+            .redemptions
+            .lock()
+            .map_err(poisoned)?
+            .get(id)
+            .cloned()
+            .map(Redeemed::Retained))
+    }
+
+    fn insert_redemption(
+        &self,
+        id: EndorsementNullifier,
+        record: &IssuanceRecord,
+    ) -> Result<Option<Redeemed>, Error> {
+        let mut redemptions = self.redemptions.lock().map_err(poisoned)?;
+        if let Some(existing) = redemptions.get(&id) {
+            return Ok(Some(Redeemed::Retained(existing.clone())));
+        }
+        redemptions.insert(id, record.clone());
+        Ok(None)
+    }
+
+    fn presentation(&self, nullifier: &CredentialNullifier) -> Result<Option<Spent>, Error> {
+        Ok(self
+            .presentations
+            .lock()
+            .map_err(poisoned)?
+            .get(nullifier)
+            .cloned()
+            .map(Spent::Retained))
     }
 
     fn insert_presentation(
         &self,
-        nullifier: [u8; 32],
+        nullifier: CredentialNullifier,
         record: &PresentationRecord,
     ) -> Result<Option<Spent>, Error> {
         let mut presentations = self.presentations.lock().map_err(poisoned)?;
@@ -204,70 +317,19 @@ impl Store for MemoryStore {
         Ok(None)
     }
 
-    fn presentation(&self, nullifier: &[u8; 32]) -> Result<Option<Spent>, Error> {
-        Ok(self
-            .presentations
-            .lock()
-            .map_err(poisoned)?
-            .get(nullifier)
-            .cloned()
-            .map(Spent::Retained))
-    }
-}
-
-// shortcut: never evicts expired sessions or tombstones; durable adapters delete them after expiry.
-impl GrantStore for MemoryStore {
-    fn insert_grant(
+    fn settle_presentation(
         &self,
-        session_id: [u8; 32],
-        state: &[u8],
-        _expires_at: u64,
-    ) -> Result<bool, Error> {
-        let mut grants = self.grants.lock().map_err(poisoned)?;
-        if grants.contains_key(&session_id) {
-            return Ok(false);
+        nullifier: &CredentialNullifier,
+        update: &CredentialUpdate,
+    ) -> Result<Option<Spent>, Error> {
+        let mut presentations = self.presentations.lock().map_err(poisoned)?;
+        let record = presentations.get_mut(nullifier).ok_or(Error::Session)?;
+        match &record.settlement {
+            Settlement::Held(_) => {
+                record.settlement = Settlement::Update(update.clone());
+                Ok(None)
+            }
+            Settlement::Update(_) => Ok(Some(Spent::Retained(record.clone()))),
         }
-        grants.insert(session_id, Some(Zeroizing::new(state.to_vec())));
-        Ok(true)
-    }
-
-    fn take_grant(&self, session_id: &[u8; 32]) -> Result<Option<GrantClaim>, Error> {
-        Ok(self
-            .grants
-            .lock()
-            .map_err(poisoned)?
-            .get_mut(session_id)
-            .map(|state| {
-                state.take().map_or(GrantClaim::Consumed, |mut state| {
-                    GrantClaim::Pending(std::mem::take(&mut *state))
-                })
-            }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_version_1_records() {
-        let mut v1 = vec![1];
-        v1.extend_from_slice(&[7; 32]);
-        v1.extend_from_slice(&9u64.to_be_bytes());
-        let mut refund = vec![1, 0, 1];
-        put_vector(&mut refund, &[5, 6]);
-        let mut consumed = v1.clone();
-        put_vector(&mut v1, &refund);
-        put_vector(&mut consumed, &[0]);
-        let record = PresentationRecord::from_bytes(&v1).unwrap();
-        assert_eq!(record.update().to_bytes(), [5, 6]);
-        assert_eq!(record.expires_at(), 9);
-        assert_eq!(
-            PresentationRecord::from_bytes(&record.to_bytes()).unwrap(),
-            record
-        );
-        let consumed = PresentationRecord::from_bytes(&consumed).unwrap();
-        assert!(consumed.update().to_bytes().is_empty());
-        assert!(PresentationRecord::from_bytes(&[3; 49]).is_err());
     }
 }
