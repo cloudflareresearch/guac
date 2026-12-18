@@ -198,7 +198,7 @@ pub fn capture(
 // Extract backend-independent ACT state bytes from guac's trusted test exports.
 // No production API exposes these upstream types or depends on this extractor.
 fn secret_payload(bytes: &[u8]) -> &[u8] {
-    assert_eq!(&bytes[..5], b"GUAC\x04");
+    assert_eq!(&bytes[..5], b"GUAC\x05");
     let (payload, rest) = vector(&bytes[40..]);
     assert!(rest.is_empty());
     payload

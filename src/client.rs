@@ -608,7 +608,7 @@ pub(crate) fn secret_envelope(
     let mut bytes = Zeroizing::new(Vec::with_capacity(
         5 + 1 + 2 + 32 + VECTOR_PREFIX + secret.len(),
     ));
-    bytes.extend_from_slice(b"GUAC\x04");
+    bytes.extend_from_slice(b"GUAC\x05");
     bytes.push(kind);
     bytes.extend_from_slice(&protocol_for_kind(kind).to_be_bytes());
     bytes.extend_from_slice(&fingerprint);
@@ -618,7 +618,7 @@ pub(crate) fn secret_envelope(
 
 pub(crate) fn read_secret(bytes: &[u8], kind: u8, fingerprint: [u8; 32]) -> Result<&[u8], Error> {
     let mut reader = Reader::trusted(bytes);
-    if reader.take(5)? != b"GUAC\x04" || reader.take(1)? != [kind] {
+    if reader.take(5)? != b"GUAC\x05" || reader.take(1)? != [kind] {
         return Err(Error::Malformed);
     }
     reader.protocol(&[protocol_for_kind(kind)])?;

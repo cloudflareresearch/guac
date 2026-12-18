@@ -221,23 +221,23 @@ fn storage_record_encodings() {
 }
 
 #[test]
-fn guac_v4_secret_envelope_validation() {
+fn guac_v5_secret_envelope_validation() {
     let anchor_cfg = AnchorConfig::new(
         &[0x42; vole_mole::ihat::VERIFY_KEY_BYTES],
         *b"epoch 2026-10-06                ",
     );
     let (_, pending_e) = anchor_cfg.request_endorsement().unwrap();
     let valid_e = pending_e.to_storage_bytes();
-    assert_eq!(&valid_e[..5], b"GUAC\x04");
+    assert_eq!(&valid_e[..5], b"GUAC\x05");
     assert_eq!(valid_e[5], 5);
     assert_eq!(u16::from_be_bytes([valid_e[6], valid_e[7]]), VOLE_IHAT);
     assert!(PendingEndorsement::from_storage_bytes(&valid_e, &anchor_cfg).is_ok());
 
-    // Reject GUAC\x03 magic.
-    let mut v3 = valid_e.to_vec();
-    v3[4] = 3;
+    // Reject pre-upgrade GUAC\x04 magic.
+    let mut v4 = valid_e.to_vec();
+    v4[4] = 4;
     assert!(matches!(
-        PendingEndorsement::from_storage_bytes(&v3, &anchor_cfg),
+        PendingEndorsement::from_storage_bytes(&v4, &anchor_cfg),
         Err(Error::Malformed)
     ));
 
@@ -277,13 +277,21 @@ fn guac_v4_secret_envelope_validation() {
     .unwrap();
     let (_, pending_i) = mod_cfg.request_credential().unwrap();
     let valid_i = pending_i.to_storage_bytes();
-    assert_eq!(&valid_i[..5], b"GUAC\x04");
+    assert_eq!(&valid_i[..5], b"GUAC\x05");
     assert_eq!(valid_i[5], 4);
     assert_eq!(
         u16::from_be_bytes([valid_i[6], valid_i[7]]),
         guac::protocol::VOLE_ACT
     );
     assert!(PendingIssuance::from_storage_bytes(&valid_i, &mod_cfg).is_ok());
+
+    // Reject pre-upgrade GUAC\x04 magic on VOLE_ACT envelopes too.
+    let mut v4_i = valid_i.to_vec();
+    v4_i[4] = 4;
+    assert!(matches!(
+        PendingIssuance::from_storage_bytes(&v4_i, &mod_cfg),
+        Err(Error::Malformed)
+    ));
 
     let mut wrong_i_proto = valid_i.to_vec();
     wrong_i_proto[7] ^= 1;
