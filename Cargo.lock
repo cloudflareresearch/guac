@@ -1014,7 +1014,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vole-mole"
 version = "0.1.0"
-source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs?rev=2f441470c353b388ec3c8c6c0f50bdfbd165c54f#2f441470c353b388ec3c8c6c0f50bdfbd165c54f"
+source = "git+https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs?rev=a231d6a1c5dac53c810ebe82d7c993138b028a43#a231d6a1c5dac53c810ebe82d7c993138b028a43"
 dependencies = [
  "aes",
  "hybrid-array",

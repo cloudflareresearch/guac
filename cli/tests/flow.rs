@@ -459,7 +459,7 @@ impl Server {
 fn serve(approval: bool) -> Arc<Server> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let anchor = Anchor::generate(*b"epoch 2026-10-06").unwrap();
+    let anchor = Anchor::generate(*b"epoch 2026-10-06                ").unwrap();
     let set = AnchorSet::new(
         &[anchor.configuration().clone()],
         NonZeroU16::new(2).unwrap(),

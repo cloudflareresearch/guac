@@ -25,7 +25,7 @@ struct Fixtures {
 }
 
 static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
-    let ctx_iss = *b"prop-epoch-00001";
+    let ctx_iss = *b"prop-epoch-00001                ";
     let a0 = Anchor::from_secret(&[1; vole_mole::ihat::ISSUE_KEY_BYTES], ctx_iss);
     let a1 = Anchor::from_secret(&[2; vole_mole::ihat::ISSUE_KEY_BYTES], ctx_iss);
     let set = AnchorSet::new(

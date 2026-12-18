@@ -86,7 +86,7 @@ impl Issuance {
         self.replay.as_ref().map(|(id, _, _)| *id)
     }
 
-    /// The 16-octet issuance context of the redeemed endorsement, which scopes `replay_id`.
+    /// The 32-octet issuance context of the redeemed endorsement, which scopes `replay_id`.
     pub fn issuance_context(&self) -> Option<&vole_mole::ihat::Context> {
         self.replay.as_ref().map(|(_, ctx, _)| ctx)
     }

@@ -6,7 +6,7 @@ use guac::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let issuance_context = *b"epoch 2026-10-06";
+    let issuance_context = *b"epoch 2026-10-06                ";
     let anchor = Anchor::generate(issuance_context)?;
     let second_anchor = Anchor::generate(issuance_context)?;
     let presentation_limit = NonZeroU16::new(2).expect("non-zero");

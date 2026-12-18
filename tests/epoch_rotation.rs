@@ -30,9 +30,9 @@ fn client_config(moderator: &Moderator, set: &AnchorSet) -> ModeratorConfig {
 #[test]
 fn previous_epoch_endorsements_redeem_during_rotation() {
     let limit = NonZeroU16::new(2).unwrap();
-    let day1 = *b"epoch 2026-10-01";
-    let day2 = *b"epoch 2026-10-02";
-    let day0 = *b"epoch 2026-09-30";
+    let day1 = *b"epoch 2026-10-01                ";
+    let day2 = *b"epoch 2026-10-02                ";
+    let day0 = *b"epoch 2026-09-30                ";
     let old = Anchor::generate(day1).unwrap();
     let other = Anchor::generate(day1).unwrap();
     let new = Anchor::generate(day2).unwrap();
@@ -122,7 +122,7 @@ fn previous_epoch_endorsements_redeem_during_rotation() {
 fn previous_set_needs_another_epoch_and_a_required_policy() {
     let limit = NonZeroU16::new(1).unwrap();
     let set = AnchorSet::new(
-        &[Anchor::generate(*b"epoch 2026-10-01")
+        &[Anchor::generate(*b"epoch 2026-10-01                ")
             .unwrap()
             .configuration()
             .clone()],

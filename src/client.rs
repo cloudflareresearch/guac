@@ -102,7 +102,7 @@ impl AnchorConfig {
     pub fn request_endorsement(&self) -> Result<(EndorsementRequest, PendingEndorsement), Error> {
         let mut rng = SeedRng::new()?;
         let (state, blinded_request) =
-            vole_mole::ihat::issue_request(&self.issuance_context, &mut rng);
+            vole_mole::ihat::issue_request(&self.key, &self.issuance_context, &mut rng);
         let mut body = Vec::with_capacity(3 + blinded_request.len());
         body.extend_from_slice(&VOLE_IHAT.to_be_bytes());
         body.push(self.truncated_key_id());
@@ -291,7 +291,8 @@ impl ModeratorConfig {
 
 fn build_issuance(configuration: &ModeratorConfig) -> Result<(Vec<u8>, PendingIssuance), Error> {
     let mut rng = SeedRng::new()?;
-    let (state, req) = vole_mole::act::issue_request(&configuration.act_context(), &mut rng);
+    let (state, req) =
+        vole_mole::act::issue_request(&configuration.key, &configuration.act_context(), &mut rng);
     let commitment: [u8; 32] = req[..32]
         .try_into()
         .expect("issue request starts with 32B commitment");

@@ -53,7 +53,7 @@ impl AnchorKey {
             .issuance_context
             .as_slice()
             .try_into()
-            .context("Anchor issuance_context must be 16 bytes")?;
+            .context("Anchor issuance_context must be 32 bytes")?;
         Ok(AnchorConfig::new(key, ctx))
     }
 }
@@ -268,7 +268,7 @@ fn accepted(base: &Url, entry: &Value) -> Result<Option<Accepted>> {
     }
     let issuance_context = bytes_any(entry, &["issuance_context", "issuance-epoch"])?;
     if issuance_context.len() != vole_mole::ihat::CTX_BYTES {
-        bail!("`issuance_context` must be 16 bytes");
+        bail!("`issuance_context` must be 32 bytes");
     }
     let (anchors_name, anchors_val) = field_any(entry, &["anchors", "anchor-set"])?;
     let keys = anchors_val
@@ -408,7 +408,7 @@ fn parse_moderator(url: &Url, access: Access, value: &Value) -> Result<Moderator
 mod tests {
     use super::*;
 
-    const CTX_ISS: vole_mole::ihat::Context = *b"epoch 2026-10-06";
+    const CTX_ISS: vole_mole::ihat::Context = *b"epoch 2026-10-06                ";
 
     #[test]
     fn rejects_oversized_anchor_config_and_invalid_keys() {

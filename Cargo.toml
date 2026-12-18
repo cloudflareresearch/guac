@@ -20,7 +20,7 @@ resolver = "3"
 browser = ["getrandom/wasm_js", "dep:wasm-bindgen", "dep:js-sys"]
 
 [dependencies]
-vole_mole = { package = "vole-mole", git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "2f441470c353b388ec3c8c6c0f50bdfbd165c54f" }
+vole_mole = { package = "vole-mole", git = "https://github.com/Moderation-of-unLinkable-Endorsements/vole-mole-rs", rev = "a231d6a1c5dac53c810ebe82d7c993138b028a43" }
 rand_core = { version = "0.10", default-features = false }
 base64 = "0.23"
 getrandom = "0.4"

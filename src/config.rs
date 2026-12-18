@@ -7,7 +7,7 @@ use crate::{
     protocol::{NO_ENDORSEMENT, VOLE_IHAT, digest, put_vector},
 };
 
-/// Authenticated Anchor key and its 16-octet VOLE-IHAT issuance context.
+/// Authenticated Anchor key and its 32-octet VOLE-IHAT issuance context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnchorConfig {
     pub(crate) key: Arc<vole_mole::ihat::VerifyKey>,
@@ -17,7 +17,7 @@ pub struct AnchorConfig {
 
 impl AnchorConfig {
     /// Constructs an Anchor configuration for a VOLE-IHAT verification key and
-    /// 16-octet issuance context.
+    /// 32-octet issuance context.
     pub fn new(
         public_key: &[u8; vole_mole::ihat::VERIFY_KEY_BYTES],
         issuance_context: vole_mole::ihat::Context,

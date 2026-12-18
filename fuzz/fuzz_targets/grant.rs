@@ -22,7 +22,7 @@ struct Fixtures {
 static FIXTURES: LazyLock<Fixtures> = LazyLock::new(|| {
     let anchor = Anchor::from_secret(
         &[7; vole_mole::ihat::ISSUE_KEY_BYTES],
-        *b"fuzz-epoch-00001",
+        *b"fuzz-epoch-00001                ",
     );
     let set = AnchorSet::new(
         &[anchor.configuration().clone()],

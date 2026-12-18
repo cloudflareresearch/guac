@@ -66,7 +66,7 @@ pub fn capture(
     anchor_index: Option<usize>,
     policy: UpdatePolicy,
 ) -> Result<Transcript, Box<dyn std::error::Error>> {
-    let ctx_iss = *b"epoch 2026-10-06";
+    let ctx_iss = *b"epoch 2026-10-06                ";
     let anchors = [Anchor::generate(ctx_iss)?, Anchor::generate(ctx_iss)?];
     let configurations: Vec<_> = anchors
         .iter()

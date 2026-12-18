@@ -224,7 +224,7 @@ fn storage_record_encodings() {
 fn guac_v4_secret_envelope_validation() {
     let anchor_cfg = AnchorConfig::new(
         &[0x42; vole_mole::ihat::VERIFY_KEY_BYTES],
-        *b"epoch 2026-10-06",
+        *b"epoch 2026-10-06                ",
     );
     let (_, pending_e) = anchor_cfg.request_endorsement().unwrap();
     let valid_e = pending_e.to_storage_bytes();
